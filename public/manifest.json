@@ -1,0 +1,18 @@
+{
+  "name": "PoseStudio — 3Dドローイング練習",
+  "short_name": "PoseStudio",
+  "description": "写真から3Dポーズを抽出し、自由な画角と30秒ドローイングで練習できる3Dデッサンリファレンス",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f5f6f8",
+  "theme_color": "#f5f6f8",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

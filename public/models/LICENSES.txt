@@ -1,0 +1,25 @@
+3D Human Models & Anatomy Assets Attribution & Licenses
+========================================================
+
+1. human-realistic.glb & human-realistic.joints.json
+   - Source: kblood/CharacterCreator (output/base_body.glb & output/base_body.joints.json)
+     https://github.com/kblood/CharacterCreator
+   - Origin: MakeHuman / MPFB2 community system assets
+   - License: CC0 1.0 Universal (Public Domain Dedication)
+
+2. mannequin-male.glb & mannequin-female.glb
+   - Source: Mesh2Motion/mesh2motion-app
+     (static/assets/human/model.glb & variations/mannequin-female.glb)
+     https://github.com/Mesh2Motion/mesh2motion-app
+   - License: CC0 1.0 Universal (Public Domain Dedication)
+
+3. ecorche-rigged.glb, public/textures/anatomy-*.png, public/textures/mannequin-*-anatomy.bin
+   - Derived from:
+     * Charleeh/ecorche (https://github.com/Charleeh/ecorche) — CC BY-SA 4.0
+     * BodyParts3D, © The Database Center for Life Science (DBCLS) — CC BY 4.0
+     * Z-Anatomy by Gauthier Kervyn — CC BY-SA 4.0
+   - Modifications by PoseStudio:
+     * Simplified muscle & skeleton meshes via voxel vertex clustering, transferred 53-bone
+       skinning weights from MakeHuman CC0 base rig, assigned color-coded anatomical palettes,
+       and projected muscle/tendon albedo and sculpted normal maps onto base body UVs.
+   - License: CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/)
