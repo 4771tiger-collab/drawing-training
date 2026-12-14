@@ -436,6 +436,9 @@ export function App() {
         label: pose.name,
         id: pose.id,
       });
+      if (pose.handPose) {
+        setDisplay((prev) => ({ ...prev, handPose: pose.handPose! }));
+      }
       if (pose.camera) {
         viewportRef.current?.applyCameraState(pose.camera);
       }
@@ -458,6 +461,9 @@ export function App() {
       label: picked.name,
       id: picked.id,
     });
+    if (picked.handPose) {
+      setDisplay((prev) => ({ ...prev, handPose: picked.handPose! }));
+    }
     showToast(`ポーズ: ${picked.name}`);
   }, [activePoseId, commitPoseChange, savedPoses, showToast]);
 
@@ -576,6 +582,9 @@ export function App() {
       setRotations(nextRot);
       setActivePoseId(pose.id);
       setActivePoseName(pose.name);
+      if (pose.handPose) {
+        setDisplay((prev) => ({ ...prev, handPose: pose.handPose! }));
+      }
       if (savedCamera) {
         viewportRef.current?.applyCameraState(savedCamera);
       } else if (randomizeAngle) {

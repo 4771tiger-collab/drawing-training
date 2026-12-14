@@ -37,6 +37,7 @@ export interface PoseItem {
   category: PoseCategory;
   tags: string[];
   rotations: BoneRotations;
+  handPose?: HandPosePreset;
   camera?: CameraState;
   thumbnail?: string;
   createdAt: number;
@@ -62,7 +63,7 @@ export type RenderStyle =
   | 'anatomy';
 
 export type StudioBackground = 'white' | 'gray' | 'dark';
-export type HandPosePreset = 'relaxed' | 'open' | 'fist' | 'point';
+export type HandPosePreset = 'relaxed' | 'grace' | 'open' | 'fist' | 'grip' | 'point';
 export type EditToolMode = 'ik' | 'rotate' | 'sliders';
 export type CanvasInteractionMode = 'view' | 'ik' | 'light';
 export type PhotoOverlayMode = 'none' | 'pip' | 'backdrop';

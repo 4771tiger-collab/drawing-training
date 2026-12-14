@@ -44,12 +44,13 @@ describe('Block mannequin, preset poses, and preview projection', () => {
     }
   });
 
-  it('provides 32 valid preset poses including reclining poses with finite joint angles', () => {
-    expect(PRESET_POSES.length).toBeGreaterThanOrEqual(32);
+  it('provides 56 valid preset poses including reclining poses with finite joint angles', () => {
+    expect(PRESET_POSES.length).toBeGreaterThanOrEqual(56);
     const reclining = PRESET_POSES.filter((p) => p.category === 'reclining');
-    expect(reclining.length).toBeGreaterThanOrEqual(4);
+    expect(reclining.length).toBeGreaterThanOrEqual(8);
 
     for (const pose of PRESET_POSES) {
+      expect(pose.handPose).toBeDefined();
       for (const bone of BONE_LIST) {
         const vec = pose.rotations[bone];
         expect(vec).toHaveLength(3);
@@ -57,7 +58,7 @@ describe('Block mannequin, preset poses, and preview projection', () => {
           expect(Number.isFinite(v)).toBe(true);
         }
       }
-      const proj = projectPoseSkeleton(pose.rotations);
+      const proj = projectPoseSkeleton(pose.rotations, pose.category);
       expect(Number.isFinite(proj.head[0])).toBe(true);
       expect(Number.isFinite(proj.head[1])).toBe(true);
       expect(proj.segments.length).toBe(10);

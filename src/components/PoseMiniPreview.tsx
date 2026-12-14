@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import * as THREE from 'three';
-import type { BoneName, BoneRotations } from '../types/pose';
+import type { BoneName, BoneRotations, PoseCategory } from '../types/pose';
 
 export interface PoseProjection {
   head: [number, number];
@@ -11,13 +11,17 @@ export interface PoseProjection {
 }
 
 const VIEW_YAW = THREE.MathUtils.degToRad(-24);
-const VIEW_PITCH = THREE.MathUtils.degToRad(8);
+const VIEW_PITCH_STANDARD = THREE.MathUtils.degToRad(8);
+const VIEW_PITCH_RECLINING = THREE.MathUtils.degToRad(36);
 
 /**
  * Projects a 19-bone pose into a crisp 2D 100x100 SVG skeleton/silhouette preview
  * using lightweight forward kinematics.
  */
-export function projectPoseSkeleton(rotations: BoneRotations): PoseProjection {
+export function projectPoseSkeleton(
+  rotations: BoneRotations,
+  category?: PoseCategory,
+): PoseProjection {
   const qOf = (b: BoneName) => {
     const r = rotations[b] ?? [0, 0, 0];
     return new THREE.Quaternion().setFromEuler(new THREE.Euler(r[0], r[1], r[2], 'XYZ'));
@@ -87,7 +91,8 @@ export function projectPoseSkeleton(rotations: BoneRotations): PoseProjection {
     rAnkle,
   ];
 
-  const camQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(VIEW_PITCH, VIEW_YAW, 0, 'YXZ'));
+  const pitch = category === 'reclining' ? VIEW_PITCH_RECLINING : VIEW_PITCH_STANDARD;
+  const camQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(pitch, VIEW_YAW, 0, 'YXZ'));
   const projected = allPts.map((pt) => {
     const v = pt.clone().applyQuaternion(camQ);
     return { x: v.x, y: -v.y };
@@ -162,11 +167,12 @@ export function projectPoseSkeleton(rotations: BoneRotations): PoseProjection {
 
 interface PoseMiniPreviewProps {
   rotations: BoneRotations;
+  category?: PoseCategory;
   className?: string;
 }
 
-export function PoseMiniPreview({ rotations, className = '' }: PoseMiniPreviewProps) {
-  const proj = useMemo(() => projectPoseSkeleton(rotations), [rotations]);
+export function PoseMiniPreview({ rotations, category, className = '' }: PoseMiniPreviewProps) {
+  const proj = useMemo(() => projectPoseSkeleton(rotations, category), [rotations, category]);
 
   const quadPoints = proj.torsoQuad.map((p) => `${p[0]},${p[1]}`).join(' ');
 

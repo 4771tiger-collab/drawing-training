@@ -46,7 +46,9 @@ const GROUPS: BoneGroup[] = ['torso', 'leftArm', 'rightArm', 'leftLeg', 'rightLe
 
 const HAND_PRESETS: Array<{ id: HandPosePreset; label: string }> = [
   { id: 'relaxed', label: '自然' },
+  { id: 'grace', label: 'しなやか' },
   { id: 'open', label: 'パー' },
+  { id: 'grip', label: '軽く握る' },
   { id: 'fist', label: 'グー' },
   { id: 'point', label: '指差し' },
 ];
@@ -189,7 +191,7 @@ export function PoseEditorPanel({
           <Hand className="h-3.5 w-3.5 text-indigo-600" />
           <span>手の形（5本指）</span>
         </div>
-        <div className="grid grid-cols-4 gap-1.5">
+        <div className="grid grid-cols-3 gap-1.5">
           {HAND_PRESETS.map((hp) => (
             <button
               key={hp.id}

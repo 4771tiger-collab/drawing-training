@@ -591,12 +591,26 @@ const HAND_CURL_ANGLES: Record<
     ring: [0.34, 0.48, 0.3],
     pinky: [0.4, 0.52, 0.34],
   },
+  grace: {
+    thumb: [0.12, 0.16, 0.1],
+    index: [0.12, 0.18, 0.12],
+    middle: [0.26, 0.38, 0.24],
+    ring: [0.44, 0.58, 0.36],
+    pinky: [0.56, 0.68, 0.42],
+  },
   open: {
     thumb: [-0.08, -0.05, 0],
     index: [-0.06, -0.04, 0],
     middle: [-0.06, -0.04, 0],
     ring: [-0.06, -0.04, 0],
     pinky: [-0.06, -0.04, 0],
+  },
+  grip: {
+    thumb: [0.38, 0.5, 0.35],
+    index: [0.78, 0.92, 0.65],
+    middle: [0.85, 0.98, 0.72],
+    ring: [0.9, 1.02, 0.75],
+    pinky: [0.88, 0.98, 0.72],
   },
   fist: {
     thumb: [0.55, 0.72, 0.5],
@@ -719,6 +733,37 @@ export async function loadHumanoidRig(
     bindPoseSpaceWorldQ.set(s, new THREE.Quaternion());
   }
 
+  // Calibrate XY elevation of clavicles (A-pose vs T-pose) while preserving bind Z protraction
+  for (const [shSlot, uaSlot, sideSign] of [
+    ['leftShoulder', 'leftUpperArm', 1],
+    ['rightShoulder', 'rightUpperArm', -1],
+  ] as const) {
+    const cDir = getBindDir(shSlot, uaSlot);
+    if (cDir) {
+      const cDirXY = new THREE.Vector3(cDir.x, cDir.y, 0);
+      if (cDirXY.lengthSq() > 1e-4) {
+        cDirXY.normalize();
+        const neutralXY = new THREE.Vector3(sideSign * 0.996, -0.085, 0).normalize();
+        bindPoseSpaceWorldQ.set(shSlot, new THREE.Quaternion().setFromUnitVectors(neutralXY, cDirXY));
+      }
+    }
+  }
+
+  const findHandChild = (handBone: THREE.Object3D | undefined, suffix: '_l' | '_r', key: string) => {
+    if (!handBone) return undefined;
+    let found: THREE.Object3D | undefined;
+    const targetA = normalizeBoneKey(`${key}_01${suffix}`);
+    const targetB = normalizeBoneKey(`${key}1${suffix}`);
+    handBone.traverse((obj) => {
+      if (found || obj === handBone) return;
+      const k = normalizeBoneKey(obj.name);
+      if (k === targetA || k === targetB || k.includes(targetA)) {
+        found = obj;
+      }
+    });
+    return found;
+  };
+
   const calibrateArmSide = (
     upperSlot: 'leftUpperArm' | 'rightUpperArm',
     lowerSlot: 'leftLowerArm' | 'rightLowerArm',
@@ -727,27 +772,57 @@ export async function loadHumanoidRig(
   ) => {
     const uDir = getBindDir(upperSlot, lowerSlot) ?? new THREE.Vector3(sideSign, -0.5, 0).normalize();
     const lDir = getBindDir(lowerSlot, handSlot);
-    let hingeX: THREE.Vector3;
+    const sfx: '_l' | '_r' = sideSign === 1 ? '_l' : '_r';
+    const handObj = slotBones[handSlot];
+    const handPos = bindWorldPos.get(handSlot);
+    const idxPos = findHandChild(handObj, sfx, 'index')?.getWorldPosition(new THREE.Vector3());
+    const midPos = findHandChild(handObj, sfx, 'middle')?.getWorldPosition(new THREE.Vector3());
+    const pnkPos = findHandChild(handObj, sfx, 'pinky')?.getWorldPosition(new THREE.Vector3());
 
+    let handX: THREE.Vector3 | null = null;
+    let handDir = lDir ?? uDir;
+    if (handPos && idxPos && midPos && pnkPos) {
+      const hDiff = midPos.clone().sub(handPos);
+      const wDiff = pnkPos.clone().sub(idxPos);
+      if (hDiff.lengthSq() > 1e-5 && wDiff.lengthSq() > 1e-5) {
+        handDir = hDiff.normalize();
+        const idxToPnk = wDiff.normalize();
+        const palmIn =
+          sideSign === 1
+            ? new THREE.Vector3().crossVectors(idxToPnk, handDir)
+            : new THREE.Vector3().crossVectors(handDir, idxToPnk);
+        if (palmIn.lengthSq() > 0.05) {
+          handX = palmIn.normalize().multiplyScalar(-sideSign);
+        }
+      }
+    }
+
+    let hingeX: THREE.Vector3;
     if (lDir) {
       const cross = new THREE.Vector3().crossVectors(uDir, lDir);
       if (cross.length() > 0.12) {
         hingeX = cross.normalize().negate();
+      } else if (handX) {
+        hingeX = handX.clone();
       } else {
         const qSwing = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, -1, 0), uDir);
         hingeX = new THREE.Vector3(1, 0, 0).applyQuaternion(qSwing);
       }
+    } else if (handX) {
+      hingeX = handX.clone();
     } else {
       const qSwing = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, -1, 0), uDir);
       hingeX = new THREE.Vector3(1, 0, 0).applyQuaternion(qSwing);
     }
 
     const uSpaceQ = quatFromYAndXHint(uDir.clone().negate(), hingeX);
-    const lSpaceQ = lDir ? quatFromYAndXHint(lDir.clone().negate(), hingeX) : uSpaceQ.clone();
+    const lowerHint = handX ?? hingeX;
+    const lSpaceQ = lDir ? quatFromYAndXHint(lDir.clone().negate(), lowerHint) : uSpaceQ.clone();
+    const hSpaceQ = quatFromYAndXHint(handDir.clone().negate(), lowerHint);
 
     bindPoseSpaceWorldQ.set(upperSlot, uSpaceQ);
     bindPoseSpaceWorldQ.set(lowerSlot, lSpaceQ);
-    bindPoseSpaceWorldQ.set(handSlot, lSpaceQ.clone());
+    bindPoseSpaceWorldQ.set(handSlot, hSpaceQ);
   };
 
   calibrateArmSide('leftUpperArm', 'leftLowerArm', 'leftHand', 1);
@@ -1330,8 +1405,8 @@ export async function loadHumanoidRig(
     const qSpine = unifiedWorldQuats.spine;
     const qChest = unifiedWorldQuats.chest;
 
-    const qSpine01 = qHips.clone().slerp(qSpine, 0.55);
-    const qSpine02 = qHips.clone().slerp(qChest, 0.58);
+    const qSpine01 = qSpine;
+    const qSpine02 = qSpine.clone().slerp(qChest, 0.5);
     const qSpine03 = qChest;
 
     setSlotWorldQuat('hips', qHips, actualWorld, rootWorldQ);
@@ -1438,20 +1513,20 @@ export async function loadHumanoidRig(
   const groundSamples: Array<{ slot: InternalSlot; margin: number }> = [
     { slot: 'leftToe', margin: 0.018 },
     { slot: 'rightToe', margin: 0.018 },
-    { slot: 'leftFoot', margin: 0.068 },
-    { slot: 'rightFoot', margin: 0.068 },
-    { slot: 'leftLowerLeg', margin: 0.065 },
-    { slot: 'rightLowerLeg', margin: 0.065 },
-    { slot: 'hips', margin: 0.13 },
-    { slot: 'spine01', margin: 0.13 },
-    { slot: 'spine03', margin: 0.15 },
-    { slot: 'leftUpperArm', margin: 0.06 },
-    { slot: 'rightUpperArm', margin: 0.06 },
-    { slot: 'leftLowerArm', margin: 0.05 },
-    { slot: 'rightLowerArm', margin: 0.05 },
-    { slot: 'leftHand', margin: 0.085 },
-    { slot: 'rightHand', margin: 0.085 },
-    { slot: 'head', margin: 0.19 },
+    { slot: 'leftFoot', margin: 0.062 },
+    { slot: 'rightFoot', margin: 0.062 },
+    { slot: 'leftLowerLeg', margin: 0.045 },
+    { slot: 'rightLowerLeg', margin: 0.045 },
+    { slot: 'hips', margin: 0.09 },
+    { slot: 'spine01', margin: 0.095 },
+    { slot: 'spine03', margin: 0.11 },
+    { slot: 'leftUpperArm', margin: 0.05 },
+    { slot: 'rightUpperArm', margin: 0.05 },
+    { slot: 'leftLowerArm', margin: 0.04 },
+    { slot: 'rightLowerArm', margin: 0.04 },
+    { slot: 'leftHand', margin: 0.035 },
+    { slot: 'rightHand', margin: 0.035 },
+    { slot: 'head', margin: 0.11 },
   ];
 
   const tmpVecA = new THREE.Vector3();

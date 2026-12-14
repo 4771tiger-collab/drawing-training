@@ -7,9 +7,9 @@
    - Origin: MakeHuman / MPFB2 community system assets
    - License: CC0 1.0 Universal (Public Domain Dedication)
 
-2. mannequin-male.glb & mannequin-female.glb
+2. mannequin-male.glb & mannequin-female.glb & src/data/presetPoses.ts
    - Source: Mesh2Motion/mesh2motion-app
-     (static/assets/human/model.glb & variations/mannequin-female.glb)
+     (static/assets/human/model.glb, variations/mannequin-female.glb, and static/assets/human/animations/*.glb)
      https://github.com/Mesh2Motion/mesh2motion-app
    - License: CC0 1.0 Universal (Public Domain Dedication)
 

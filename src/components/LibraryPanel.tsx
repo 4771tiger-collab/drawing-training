@@ -298,7 +298,7 @@ export function LibraryPanel({
                     </div>
                   ) : (
                     <div className="relative aspect-[4/3] w-full overflow-hidden bg-gradient-to-br from-slate-50 to-indigo-50/40 p-2">
-                      <PoseMiniPreview rotations={pose.rotations} />
+                      <PoseMiniPreview rotations={pose.rotations} category={pose.category} />
                       <span className="absolute bottom-1.5 left-1.5 rounded-full border border-slate-200/80 bg-white/90 px-2 py-0.5 text-[9px] font-semibold text-slate-600">
                         {CATEGORY_LABELS[pose.category]}
                       </span>
