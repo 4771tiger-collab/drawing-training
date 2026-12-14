@@ -113,7 +113,7 @@ export function PracticeSetupModal({
               <Timer className="h-4 w-4" />
             </div>
             <div>
-              <h2 className="text-sm font-bold text-slate-900">30秒ドローイング（タイマー練習）</h2>
+              <h2 className="text-sm font-bold text-slate-900">タイマー練習</h2>
               <p className="text-[11px] text-slate-500">
                 今日: {stats.todayCount}体 / 累計: {stats.totalCount}体
               </p>
@@ -301,6 +301,23 @@ export function PracticeSetupModal({
                 type="checkbox"
                 checked={config.randomMirror}
                 onChange={(e) => onChangeConfig({ randomMirror: e.target.checked })}
+                className="h-4 w-4 accent-indigo-600"
+              />
+            </label>
+
+            <div className="h-px bg-slate-200" />
+
+            <label className="flex cursor-pointer items-center justify-between gap-3">
+              <div>
+                <p className="text-xs font-semibold text-slate-800">男性と女性をランダムに出題</p>
+                <p className="text-[11px] text-slate-500">
+                  リアルモデルのときだけ有効。終了すると元の体型に戻ります
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={config.randomBody}
+                onChange={(e) => onChangeConfig({ randomBody: e.target.checked })}
                 className="h-4 w-4 accent-indigo-600"
               />
             </label>

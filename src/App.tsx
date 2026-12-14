@@ -20,9 +20,12 @@ import type {
   CanvasInteractionMode,
   DisplaySettings,
   EditToolMode,
+  HandPosePreset,
   ModelPreset,
+  MorphSettings,
   PhotoOverlayMode,
   PoseCategory,
+  PoseDetail,
   PoseDetectionQuality,
   PoseDetectionResult,
   PoseItem,
@@ -31,12 +34,16 @@ import type {
 } from './types/pose';
 import {
   cloneRotations,
+  copySideDetail,
   copySideRotations,
   createNeutralRotations,
+  mirrorDetail,
   mirrorRotations,
+  withoutFingers,
 } from './lib/poseMath';
 import { assetUrl } from './lib/assetUrl';
 import { PRESET_POSES } from './data/presetPoses';
+import { FEMALE_BODY, MALE_BODY } from './data/bodyPresets';
 import { detectPoseFromFile } from './lib/mediapipePose';
 import {
   deletePoseFromDb,
@@ -72,17 +79,11 @@ const DEFAULT_DISPLAY: DisplaySettings = {
   renderStyle: 'clay',
   studioBackground: 'white',
   handPose: 'relaxed',
-  morphs: {
-    gender: 0,
-    muscle: 0.2,
-    weight: 0,
-    height: 0,
-    age: 0,
-    idealProportions: 0.35,
-  },
+  morphs: MALE_BODY,
   silhouette: false,
   grayscale: false,
   showFloorGrid: true,
+  showProps: true,
   showCenterLine: false,
   overlayGrid: 'none',
   focalLength: 50,
@@ -99,6 +100,7 @@ const DEFAULT_PRACTICE_CONFIG: PracticeConfig = {
   randomAngle: true,
   angleElevationMode: 'level',
   randomMirror: true,
+  randomBody: true,
   restSec: 3,
   soundEnabled: true,
 };
@@ -117,9 +119,32 @@ interface PracticeSessionState {
   elapsedSessionSec: number;
 }
 
+interface PoseSnapshot {
+  rotations: BoneRotations;
+  detail?: PoseDetail;
+  handPose: HandPosePreset;
+  name: string;
+  id: string | null;
+}
+
+interface PoseHistory {
+  past: PoseSnapshot[];
+  future: PoseSnapshot[];
+}
+
+const HISTORY_LIMIT = 40;
+
+/** Toolbar heights that the figure should stay clear of, in CSS pixels */
+const UI_INSETS = {
+  studio: { top: 60, bottom: 112 },
+  practice: { top: 64, bottom: 104 },
+  zen: { top: 12, bottom: 12 },
+};
+
 interface PracticeHistoryEntry {
   pose: PoseItem;
   mirrored: boolean;
+  morphs: MorphSettings | null;
   camera?: CameraState;
 }
 
@@ -170,10 +195,13 @@ export function App() {
   const [rotations, setRotations] = useState<BoneRotations>(() =>
     cloneRotations(PRESET_POSES[0].rotations),
   );
+  const [detail, setDetail] = useState<PoseDetail | undefined>(PRESET_POSES[0].detail);
   const [animateTransition, setAnimateTransition] = useState(true);
-  const [pastStack, setPastStack] = useState<BoneRotations[]>([]);
-  const [futureStack, setFutureStack] = useState<BoneRotations[]>([]);
-  const sliderAnchorRef = useRef<BoneRotations | null>(null);
+  const [history, setHistory] = useState<PoseHistory>({ past: [], future: [] });
+  /** State before the running slider, gizmo or IK drag */
+  const dragAnchorRef = useRef<PoseSnapshot | null>(null);
+  const historyRef = useRef(history);
+  historyRef.current = history;
 
   const [activePoseId, setActivePoseId] = useState<string | null>(PRESET_POSES[0].id);
   const [activePoseName, setActivePoseName] = useState<string>(PRESET_POSES[0].name);
@@ -188,6 +216,15 @@ export function App() {
   const [display, setDisplay] = useState<DisplaySettings>(() =>
     loadDisplaySettings(DEFAULT_DISPLAY),
   );
+  const currentPose: PoseSnapshot = {
+    rotations,
+    detail,
+    handPose: display.handPose,
+    name: activePoseName,
+    id: activePoseId,
+  };
+  const currentPoseRef = useRef(currentPose);
+  currentPoseRef.current = currentPose;
   const [hasMorphs, setHasMorphs] = useState(true);
   const [zenMode, setZenMode] = useState(false);
 
@@ -236,6 +273,13 @@ export function App() {
   useEffect(() => {
     savePracticeConfig(practiceConfig);
   }, [practiceConfig]);
+
+  /** Body of the current practice pose; the user's own body settings stay untouched */
+  const [practiceMorphs, setPracticeMorphs] = useState<MorphSettings | null>(null);
+  const viewDisplay = useMemo(
+    () => (practice.active && practiceMorphs ? { ...display, morphs: practiceMorphs } : display),
+    [display, practice.active, practiceMorphs],
+  );
 
   const wakeLock = useScreenWakeLock(practice.active);
 
@@ -292,32 +336,74 @@ export function App() {
   }, []);
 
   // History helpers
-  const flushSliderHistory = useCallback(() => {
-    if (!sliderAnchorRef.current) return;
-    const anchor = sliderAnchorRef.current;
-    sliderAnchorRef.current = null;
-    setPastStack((prev) => [...prev.slice(-39), anchor]);
-    setFutureStack([]);
+  const pushHistory = useCallback((snapshot: PoseSnapshot) => {
+    setHistory((h) => ({ past: [...h.past.slice(1 - HISTORY_LIMIT), snapshot], future: [] }));
   }, []);
 
+  const showSnapshot = useCallback((snapshot: PoseSnapshot) => {
+    setAnimateTransition(true);
+    setRotations(cloneRotations(snapshot.rotations));
+    setDetail(snapshot.detail);
+    setDisplay((prev) => ({ ...prev, handPose: snapshot.handPose }));
+    setActivePoseName(snapshot.name);
+    setActivePoseId(snapshot.id);
+  }, []);
+
+  const finishDrag = useCallback(() => {
+    const anchor = dragAnchorRef.current;
+    dragAnchorRef.current = null;
+    // A click that moved nothing must not leave an empty undo step
+    if (anchor && anchor.rotations !== currentPoseRef.current.rotations) pushHistory(anchor);
+  }, [pushHistory]);
+
   const commitPoseChange = useCallback(
-    (nextRotations: BoneRotations, opts?: { animate?: boolean; label?: string; id?: string | null }) => {
-      flushSliderHistory();
-      setPastStack((prev) => [...prev.slice(-39), cloneRotations(rotations)]);
-      setFutureStack([]);
-      setAnimateTransition(opts?.animate ?? true);
+    (
+      nextRotations: BoneRotations,
+      opts: {
+        animate?: boolean;
+        label: string;
+        id?: string | null;
+        detail: PoseDetail | undefined;
+        handPose?: HandPosePreset;
+      },
+    ) => {
+      finishDrag();
+      pushHistory(currentPoseRef.current);
+      setAnimateTransition(opts.animate ?? true);
       setRotations(cloneRotations(nextRotations));
-      if (opts?.label !== undefined) setActivePoseName(opts.label);
-      if (opts?.id !== undefined) setActivePoseId(opts.id);
+      setDetail(opts.detail);
+      const { handPose } = opts;
+      if (handPose) setDisplay((prev) => ({ ...prev, handPose }));
+      setActivePoseName(opts.label);
+      setActivePoseId(opts.id ?? null);
     },
-    [flushSliderHistory, rotations],
+    [finishDrag, pushHistory],
   );
 
-  const handleSliderStart = useCallback(() => {
-    if (!sliderAnchorRef.current) {
-      sliderAnchorRef.current = cloneRotations(rotations);
-    }
-  }, [rotations]);
+  const handleMirrorPose = useCallback(() => {
+    const cur = currentPoseRef.current;
+    commitPoseChange(mirrorRotations(cur.rotations), {
+      label: `${cur.name} (反転)`,
+      detail: mirrorDetail(cur.detail),
+    });
+  }, [commitPoseChange]);
+
+  const handleChangeHandPose = useCallback(
+    (handPose: HandPosePreset) => {
+      const cur = currentPoseRef.current;
+      commitPoseChange(cur.rotations, {
+        label: cur.name,
+        id: cur.id,
+        detail: withoutFingers(cur.detail),
+        handPose,
+      });
+    },
+    [commitPoseChange],
+  );
+
+  const handleDragStart = useCallback(() => {
+    dragAnchorRef.current ??= currentPoseRef.current;
+  }, []);
 
   const handleChangeBoneAxis = useCallback(
     (bone: BoneName, axis: 0 | 1 | 2, rad: number) => {
@@ -341,39 +427,26 @@ export function App() {
   }, []);
 
   const handleUndo = useCallback(() => {
-    if (sliderAnchorRef.current) {
-      const anchor = sliderAnchorRef.current;
-      sliderAnchorRef.current = null;
-      setFutureStack((f) => [cloneRotations(rotations), ...f]);
-      setAnimateTransition(true);
-      setRotations(anchor);
+    const anchor = dragAnchorRef.current;
+    if (anchor) {
+      dragAnchorRef.current = null;
+      showSnapshot(anchor);
       return;
     }
-    setPastStack((prev) => {
-      if (prev.length === 0) return prev;
-      const previous = prev[prev.length - 1];
-      setFutureStack((f) => [cloneRotations(rotations), ...f]);
-      setAnimateTransition(true);
-      setRotations(previous);
-      setActivePoseId(null);
-      setActivePoseName('カスタム調整');
-      return prev.slice(0, -1);
-    });
-  }, [rotations]);
+    const previous = historyRef.current.past.at(-1);
+    if (!previous) return;
+    const current = currentPoseRef.current;
+    setHistory((h) => ({ past: h.past.slice(0, -1), future: [current, ...h.future] }));
+    showSnapshot(previous);
+  }, [showSnapshot]);
 
   const handleRedo = useCallback(() => {
-    sliderAnchorRef.current = null;
-    setFutureStack((prev) => {
-      if (prev.length === 0) return prev;
-      const next = prev[0];
-      setPastStack((p) => [...p.slice(-39), cloneRotations(rotations)]);
-      setAnimateTransition(true);
-      setRotations(next);
-      setActivePoseId(null);
-      setActivePoseName('カスタム調整');
-      return prev.slice(1);
-    });
-  }, [rotations]);
+    const next = historyRef.current.future[0];
+    if (!next) return;
+    const current = currentPoseRef.current;
+    setHistory((h) => ({ past: [...h.past, current], future: h.future.slice(1) }));
+    showSnapshot(next);
+  }, [showSnapshot]);
 
   // Photo Pose Detection
   const handleProcessFile = useCallback(
@@ -392,7 +465,11 @@ export function App() {
           commitPoseChange(primary.rotations, {
             animate: true,
             label: '写真抽出ポーズ',
-            id: null,
+            detail: undefined,
+          });
+          viewportRef.current?.framePose({
+            rotations: primary.rotations,
+            handPose: currentPoseRef.current.handPose,
           });
         }
         if (window.innerWidth < 1024) {
@@ -422,56 +499,56 @@ export function App() {
       commitPoseChange(cand.rotations, {
         animate: true,
         label: `写真抽出（人物${index + 1}）`,
-        id: null,
+        detail: undefined,
       });
     },
     [commitPoseChange, lastDetection],
   );
 
   // Select Preset / Saved Pose
-  const handleSelectPose = useCallback(
+  const showPose = useCallback(
     (pose: PoseItem) => {
+      const handPose = pose.handPose ?? currentPoseRef.current.handPose;
       commitPoseChange(pose.rotations, {
-        animate: true,
         label: pose.name,
         id: pose.id,
+        detail: pose.detail,
+        handPose,
       });
-      if (pose.handPose) {
-        setDisplay((prev) => ({ ...prev, handPose: pose.handPose! }));
-      }
       if (pose.camera) {
         viewportRef.current?.applyCameraState(pose.camera);
-      }
-      if (window.innerWidth < 1024) {
-        setMobileSheetCompact(true);
+      } else {
+        viewportRef.current?.framePose({ rotations: pose.rotations, handPose, detail: pose.detail });
       }
     },
     [commitPoseChange],
   );
 
+  const handleSelectPose = useCallback(
+    (pose: PoseItem) => {
+      showPose(pose);
+      if (window.innerWidth < 1024) {
+        setMobileSheetCompact(true);
+      }
+    },
+    [showPose],
+  );
+
   // Quick 1-Tap Artist Actions
   const handleRandomPose = useCallback(() => {
-    const pool = [...savedPoses, ...PRESET_POSES];
-    if (pool.length === 0) return;
-    const candidates = pool.filter((p) => p.id !== activePoseId);
-    const pickFrom = candidates.length > 0 ? candidates : pool;
-    const picked = pickFrom[Math.floor(Math.random() * pickFrom.length)];
-    commitPoseChange(picked.rotations, {
-      animate: true,
-      label: picked.name,
-      id: picked.id,
-    });
-    if (picked.handPose) {
-      setDisplay((prev) => ({ ...prev, handPose: picked.handPose! }));
-    }
+    const pool = [...savedPoses, ...PRESET_POSES].filter((p) => p.id !== activePoseId);
+    const picked = pool[Math.floor(Math.random() * pool.length)];
+    if (!picked) return;
+    showPose(picked);
     showToast(`ポーズ: ${picked.name}`);
-  }, [activePoseId, commitPoseChange, savedPoses, showToast]);
+  }, [activePoseId, savedPoses, showPose, showToast]);
 
   const handleMirrorViewCheck = useCallback(() => {
-    commitPoseChange(mirrorRotations(rotations), {
+    const cur = currentPoseRef.current;
+    commitPoseChange(mirrorRotations(cur.rotations), {
       animate: false,
-      label: `${activePoseName} (鏡面)`,
-      id: null,
+      label: `${cur.name} (鏡面)`,
+      detail: mirrorDetail(cur.detail),
     });
     viewportRef.current?.flipCameraMirror();
     setDisplay((prev) => ({
@@ -479,7 +556,7 @@ export function App() {
       lightAzimuth: prev.lightAzimuth === 0 ? 0 : -prev.lightAzimuth,
     }));
     showToast('鏡面反転チェックを適用');
-  }, [activePoseName, commitPoseChange, rotations, showToast]);
+  }, [commitPoseChange, showToast]);
 
   const handleExportReferencePng = useCallback(() => {
     const dataUrl = viewportRef.current?.exportReferencePng();
@@ -502,7 +579,7 @@ export function App() {
       category: PoseCategory;
       includeCamera: boolean;
     }) => {
-      flushSliderHistory();
+      finishDrag();
       const thumbnail = viewportRef.current?.captureThumbnail() ?? '';
       const camera = includeCamera ? viewportRef.current?.getCameraState() : undefined;
       const newItem: PoseItem = {
@@ -511,6 +588,8 @@ export function App() {
         category,
         tags: [category === 'custom' ? 'カスタム' : category],
         rotations: cloneRotations(rotations),
+        handPose: display.handPose,
+        detail,
         camera,
         thumbnail: thumbnail || undefined,
         createdAt: Date.now(),
@@ -521,7 +600,7 @@ export function App() {
       setActivePoseId(newItem.id);
       setActivePoseName(newItem.name);
     },
-    [flushSliderHistory, rotations],
+    [detail, display.handPose, finishDrag, rotations],
   );
 
   const handleDeleteSavedPose = useCallback(async (id: string) => {
@@ -571,29 +650,47 @@ export function App() {
 
   const applyPracticePose = useCallback(
     (
-      pose: PoseItem,
-      mirror: boolean,
-      randomizeAngle: boolean,
-      elevationMode: PracticeConfig['angleElevationMode'],
-      savedCamera?: CameraState,
+      entry: PracticeHistoryEntry,
+      view: { randomize: boolean; elevationMode: PracticeConfig['angleElevationMode'] },
     ) => {
-      const nextRot = mirror ? mirrorRotations(pose.rotations) : cloneRotations(pose.rotations);
+      const { pose, mirrored, morphs } = entry;
+      const poseView = {
+        rotations: mirrored ? mirrorRotations(pose.rotations) : cloneRotations(pose.rotations),
+        handPose: pose.handPose ?? currentPoseRef.current.handPose,
+        detail: mirrored ? mirrorDetail(pose.detail) : pose.detail,
+      };
       setAnimateTransition(true);
-      setRotations(nextRot);
+      setRotations(poseView.rotations);
+      setDetail(poseView.detail);
+      setDisplay((prev) => ({ ...prev, handPose: poseView.handPose }));
+      setPracticeMorphs(morphs);
       setActivePoseId(pose.id);
       setActivePoseName(pose.name);
-      if (pose.handPose) {
-        setDisplay((prev) => ({ ...prev, handPose: pose.handPose! }));
-      }
-      if (savedCamera) {
-        viewportRef.current?.applyCameraState(savedCamera);
-      } else if (randomizeAngle) {
-        viewportRef.current?.setRandomCamera(elevationMode);
-      } else if (pose.camera) {
+      if (entry.camera) {
+        viewportRef.current?.applyCameraState(entry.camera);
+      } else if (view.randomize) {
+        viewportRef.current?.setRandomCamera(view.elevationMode, poseView);
+      } else if (pose.camera && !mirrored) {
         viewportRef.current?.applyCameraState(pose.camera);
+      } else {
+        viewportRef.current?.framePose(poseView);
       }
     },
     [],
+  );
+
+  const makePracticeEntry = useCallback(
+    (pose: PoseItem, config: PracticeConfig): PracticeHistoryEntry => ({
+      pose,
+      mirrored: config.randomMirror && Math.random() < 0.5,
+      morphs:
+        config.randomBody && display.modelPreset === 'realistic'
+          ? Math.random() < 0.5
+            ? MALE_BODY
+            : FEMALE_BODY
+          : null,
+    }),
+    [display.modelPreset],
   );
 
   const drawNextPoseFromQueue = useCallback((pool: PoseItem[]): PoseItem | null => {
@@ -623,7 +720,8 @@ export function App() {
       if (pool.length === 0) return;
 
       if (effectiveConfig.soundEnabled) unlockAudio();
-      flushSliderHistory();
+      finishDrag();
+      pushHistory(currentPoseRef.current);
       setSelectedBone(null);
       setCameraLocked(false);
       setInteractionMode('view');
@@ -636,15 +734,13 @@ export function App() {
       const firstPose = drawNextPoseFromQueue(pool);
       if (!firstPose) return;
 
-      const mirrored = effectiveConfig.randomMirror && Math.random() < 0.5;
-      applyPracticePose(
-        firstPose,
-        mirrored,
-        effectiveConfig.randomAngle,
-        effectiveConfig.angleElevationMode,
-      );
-      const camSnap = viewportRef.current?.getCameraState();
-      practiceHistoryRef.current = [{ pose: firstPose, mirrored, camera: camSnap }];
+      const entry = makePracticeEntry(firstPose, effectiveConfig);
+      applyPracticePose(entry, {
+        randomize: effectiveConfig.randomAngle,
+        elevationMode: effectiveConfig.angleElevationMode,
+      });
+      entry.camera = viewportRef.current?.getCameraState();
+      practiceHistoryRef.current = [entry];
       practiceHistoryIdxRef.current = 0;
 
       if (effectiveConfig.soundEnabled) playPoseChange();
@@ -658,7 +754,7 @@ export function App() {
         totalSecForStep: effectiveConfig.durationSec,
         currentIndex: 1,
         currentPose: firstPose,
-        isMirrored: mirrored,
+        isMirrored: entry.mirrored,
         completedInSession: 0,
         elapsedSessionSec: 0,
       });
@@ -666,8 +762,10 @@ export function App() {
     [
       applyPracticePose,
       drawNextPoseFromQueue,
-      flushSliderHistory,
+      finishDrag,
+      makePracticeEntry,
       practiceConfig,
+      pushHistory,
       savedPoses,
     ],
   );
@@ -698,34 +796,24 @@ export function App() {
         return;
       }
 
+      const practiceView = {
+        randomize: practiceConfig.randomAngle,
+        elevationMode: practiceConfig.angleElevationMode,
+      };
+
       // If user stepped backward, replay forward through history first
       const nextHistIdx = practiceHistoryIdxRef.current + 1;
       let nextEntry: PracticeHistoryEntry | undefined = practiceHistoryRef.current[nextHistIdx];
 
       if (nextEntry) {
         practiceHistoryIdxRef.current = nextHistIdx;
-        applyPracticePose(
-          nextEntry.pose,
-          nextEntry.mirrored,
-          false,
-          practiceConfig.angleElevationMode,
-          nextEntry.camera,
-        );
+        applyPracticePose(nextEntry, practiceView);
       } else {
         const nextPose = drawNextPoseFromQueue(practicePool);
         if (!nextPose) return;
-        const mirrored = practiceConfig.randomMirror && Math.random() < 0.5;
-        applyPracticePose(
-          nextPose,
-          mirrored,
-          practiceConfig.randomAngle,
-          practiceConfig.angleElevationMode,
-        );
-        nextEntry = {
-          pose: nextPose,
-          mirrored,
-          camera: viewportRef.current?.getCameraState(),
-        };
+        nextEntry = makePracticeEntry(nextPose, practiceConfig);
+        applyPracticePose(nextEntry, practiceView);
+        nextEntry.camera = viewportRef.current?.getCameraState();
         practiceHistoryRef.current.push(nextEntry);
         practiceHistoryIdxRef.current = practiceHistoryRef.current.length - 1;
       }
@@ -747,13 +835,8 @@ export function App() {
     [
       applyPracticePose,
       drawNextPoseFromQueue,
-      practiceConfig.angleElevationMode,
-      practiceConfig.count,
-      practiceConfig.durationSec,
-      practiceConfig.randomAngle,
-      practiceConfig.randomMirror,
-      practiceConfig.restSec,
-      practiceConfig.soundEnabled,
+      makePracticeEntry,
+      practiceConfig,
       practicePool,
     ],
   );
@@ -766,13 +849,10 @@ export function App() {
     const prevEntry = practiceHistoryRef.current[practiceHistoryIdxRef.current];
     if (!prevEntry) return;
 
-    applyPracticePose(
-      prevEntry.pose,
-      prevEntry.mirrored,
-      false,
-      practiceConfig.angleElevationMode,
-      prevEntry.camera,
-    );
+    applyPracticePose(prevEntry, {
+      randomize: false,
+      elevationMode: practiceConfig.angleElevationMode,
+    });
     if (practiceConfig.soundEnabled) playPoseChange();
 
     setPractice({
@@ -794,39 +874,45 @@ export function App() {
   useEffect(() => {
     if (!practice.active || practice.isPaused || practice.isCompleted) return;
 
+    // Measured against the clock: intervals are throttled in background tabs and drift under load
+    let last = performance.now();
     const timer = window.setInterval(() => {
+      const now = performance.now();
+      const passed = (now - last) / 1000;
+      last = now;
       const cur = practiceRef.current;
       if (!cur.active || cur.isPaused || cur.isCompleted) return;
 
-      const nextRem = cur.remainingSec - 1;
-
-      if (cur.isResting) {
-        if (nextRem <= 0) {
-          if (practiceConfig.soundEnabled) playPoseChange();
-          setPractice({
-            ...cur,
-            isResting: false,
-            remainingSec: practiceConfig.durationSec,
-            totalSecForStep: practiceConfig.durationSec,
-          });
-        } else {
-          if (practiceConfig.soundEnabled && nextRem <= 3) playTick();
-          setPractice({ ...cur, remainingSec: nextRem });
-        }
-        return;
+      const nextRem = Math.max(0, cur.remainingSec - passed);
+      const secondChanged = Math.ceil(nextRem) !== Math.ceil(cur.remainingSec);
+      const tickFrom = cur.isResting ? 3 : 5;
+      if (practiceConfig.soundEnabled && nextRem > 0 && secondChanged && nextRem <= tickFrom) {
+        playTick();
       }
 
-      if (nextRem <= 0) {
-        advanceToNextPose(true);
-      } else {
-        if (practiceConfig.soundEnabled && nextRem <= 5) playTick();
+      const updated: PracticeSessionState = {
+        ...cur,
+        remainingSec: nextRem,
+        elapsedSessionSec: cur.isResting
+          ? cur.elapsedSessionSec
+          : cur.elapsedSessionSec + Math.min(passed, cur.remainingSec),
+      };
+      practiceRef.current = updated;
+
+      if (nextRem > 0) {
+        setPractice(updated);
+      } else if (cur.isResting) {
+        if (practiceConfig.soundEnabled) playPoseChange();
         setPractice({
-          ...cur,
-          remainingSec: nextRem,
-          elapsedSessionSec: cur.elapsedSessionSec + 1,
+          ...updated,
+          isResting: false,
+          remainingSec: practiceConfig.durationSec,
+          totalSecForStep: practiceConfig.durationSec,
         });
+      } else {
+        advanceToNextPose(true);
       }
-    }, 1000);
+    }, 200);
 
     return () => window.clearInterval(timer);
   }, [
@@ -870,10 +956,20 @@ export function App() {
         return;
       }
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
-        e.preventDefault();
-        if (e.shiftKey) handleRedo();
-        else handleUndo();
+      if (e.ctrlKey || e.metaKey || e.altKey) {
+        const key = e.key.toLowerCase();
+        if (!e.altKey && (key === 'z' || key === 'y') && !practiceRef.current.active) {
+          e.preventDefault();
+          if (key === 'y' || e.shiftKey) handleRedo();
+          else handleUndo();
+        }
+        // Everything else (Ctrl+R, Ctrl+H, Alt+←...) belongs to the browser
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        setPracticeModalOpen(false);
+        setQrModalOpen(false);
         return;
       }
 
@@ -915,6 +1011,9 @@ export function App() {
     };
   }, [advanceToNextPose, goToPrevPracticePose, handleProcessFile, handleRedo, handleUndo]);
 
+  const canUndo = history.past.length > 0 || dragAnchorRef.current !== null;
+  const canRedo = history.future.length > 0;
+
   const openSaveDialog = () => {
     setDesktopTab('library');
     setSidebarOpen(true);
@@ -952,13 +1051,7 @@ export function App() {
             onChangeOverlayMode={setPhotoOverlayMode}
             onChangePhotoOpacity={setPhotoOpacity}
             onProcessFile={handleProcessFile}
-            onMirrorPose={() =>
-              commitPoseChange(mirrorRotations(rotations), {
-                animate: true,
-                label: `${activePoseName} (反転)`,
-                id: null,
-              })
-            }
+            onMirrorPose={handleMirrorPose}
             onGoToEditor={() => openEditorTab('ik')}
             onGoToSave={openSaveDialog}
           />
@@ -969,41 +1062,33 @@ export function App() {
             rotations={rotations}
             selectedBone={selectedBone}
             editToolMode={editToolMode}
-            handPose={display.handPose}
+            handPose={detail?.fingers ? null : display.handPose}
             onChangeEditToolMode={setEditToolMode}
-            onChangeHandPose={(hp) => setDisplay((prev) => ({ ...prev, handPose: hp }))}
+            onChangeHandPose={handleChangeHandPose}
             onSelectBone={setSelectedBone}
-            onSliderStart={handleSliderStart}
-            onSliderCommit={flushSliderHistory}
+            onSliderStart={handleDragStart}
+            onSliderCommit={finishDrag}
             onChangeBoneAxis={handleChangeBoneAxis}
             onResetBone={(bone) => {
               const next = cloneRotations(rotations);
               next[bone] = [0, 0, 0];
-              commitPoseChange(next, { animate: true, id: null, label: 'カスタム調整' });
+              commitPoseChange(next, { label: 'カスタム調整', detail });
             }}
             onResetAll={() =>
               commitPoseChange(createNeutralRotations(), {
-                animate: true,
-                id: null,
                 label: 'ニュートラル直立',
+                detail: undefined,
               })
             }
-            onMirror={() =>
-              commitPoseChange(mirrorRotations(rotations), {
-                animate: true,
-                id: null,
-                label: `${activePoseName} (反転)`,
-              })
-            }
+            onMirror={handleMirrorPose}
             onCopySide={(from) =>
               commitPoseChange(copySideRotations(rotations, from), {
-                animate: true,
-                id: null,
                 label: 'カスタム調整',
+                detail: copySideDetail(detail, from),
               })
             }
-            canUndo={pastStack.length > 0 || sliderAnchorRef.current !== null}
-            canRedo={futureStack.length > 0}
+            canUndo={canUndo}
+            canRedo={canRedo}
             onUndo={handleUndo}
             onRedo={handleRedo}
           />
@@ -1080,8 +1165,6 @@ export function App() {
     !hideStudioChrome &&
     ((sidebarOpen && desktopTab === 'edit') || mobileTab === 'edit');
 
-  const canUndo = pastStack.length > 0 || sliderAnchorRef.current !== null;
-  const canRedo = futureStack.length > 0;
 
   return (
     <div className="relative flex h-dvh w-screen flex-col overflow-hidden bg-[#f5f6f8] text-slate-900">
@@ -1165,8 +1248,10 @@ export function App() {
           <Viewport3D
             ref={viewportRef}
             rotations={rotations}
+            detail={detail}
+            uiInsets={practice.active ? UI_INSETS.practice : zenMode ? UI_INSETS.zen : UI_INSETS.studio}
             animatePoseTransition={animateTransition}
-            display={display}
+            display={viewDisplay}
             selectedBone={selectedBone}
             editToolMode={editToolMode}
             interactionMode={interactionMode}
@@ -1176,9 +1261,9 @@ export function App() {
             photoPreviewUrl={lastDetection?.previewDataUrl}
             photoOpacity={photoOpacity}
             onSelectBone={setSelectedBone}
-            onIkPoseStart={handleSliderStart}
+            onIkPoseStart={handleDragStart}
             onIkPoseChange={handleIkPoseChange}
-            onIkPoseCommit={flushSliderHistory}
+            onIkPoseCommit={finishDrag}
             onLightDrag={(az, el) =>
               setDisplay((prev) => ({ ...prev, lightAzimuth: az, lightElevation: el }))
             }
@@ -1210,13 +1295,7 @@ export function App() {
             onCameraPreset={(preset: CameraPreset) => viewportRef.current?.setCameraPreset(preset)}
             onUndo={handleUndo}
             onRedo={handleRedo}
-            onMirrorPose={() =>
-              commitPoseChange(mirrorRotations(rotations), {
-                animate: true,
-                label: `${activePoseName} (反転)`,
-                id: null,
-              })
-            }
+            onMirrorPose={handleMirrorPose}
             onRandomPose={handleRandomPose}
             onRandomAngle={() => viewportRef.current?.setRandomCamera('dynamic')}
             onMirrorViewCheck={handleMirrorViewCheck}
@@ -1464,7 +1543,11 @@ export function App() {
         isCompleted={practice.isCompleted}
         remainingSec={practice.remainingSec}
         totalSecForStep={practice.totalSecForStep}
-        currentIndex={practice.currentIndex}
+        currentIndex={
+          practiceConfig.count > 0
+            ? Math.min(practice.completedInSession + 1, practiceConfig.count)
+            : practice.currentIndex
+        }
         targetCount={practiceConfig.count}
         poseName={practice.currentPose?.name ?? activePoseName}
         isMirrored={practice.isMirrored}

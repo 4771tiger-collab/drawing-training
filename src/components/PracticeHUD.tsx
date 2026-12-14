@@ -88,8 +88,8 @@ export function PracticeHUD({
   const isDark = studioBackground === 'dark';
 
   if (isCompleted) {
-    const mins = Math.floor(elapsedSessionSec / 60);
-    const secs = elapsedSessionSec % 60;
+    const mins = Math.floor(Math.round(elapsedSessionSec) / 60);
+    const secs = Math.round(elapsedSessionSec) % 60;
     return (
       <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/35 p-4 backdrop-blur-sm">
         <div className="w-full max-w-sm rounded-3xl border border-slate-200 bg-white p-6 text-center shadow-2xl">

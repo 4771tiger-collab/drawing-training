@@ -311,3 +311,25 @@ export function copySideRotations(
 export function degVec(x: number, y: number, z: number): Vec3 {
   return [degToRad(x), degToRad(y), degToRad(z)];
 }
+
+/** Mirrors hand shapes along with the pose; lift and prop are symmetric. */
+export function mirrorDetail(detail: PoseDetail | undefined): PoseDetail | undefined {
+  if (!detail?.fingers) return detail;
+  return { ...detail, fingers: { left: detail.fingers.right, right: detail.fingers.left } };
+}
+
+export function copySideDetail(
+  detail: PoseDetail | undefined,
+  from: 'left' | 'right',
+): PoseDetail | undefined {
+  if (!detail?.fingers) return detail;
+  const curls = detail.fingers[from];
+  return { ...detail, fingers: { left: curls, right: curls } };
+}
+
+/** Removes the per-hand finger shapes so that the global hand preset applies again. */
+export function withoutFingers(detail: PoseDetail | undefined): PoseDetail | undefined {
+  if (!detail?.fingers) return detail;
+  const { fingers: _fingers, ...rest } = detail;
+  return Object.keys(rest).length > 0 ? rest : undefined;
+}

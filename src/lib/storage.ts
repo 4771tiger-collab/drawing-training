@@ -1,4 +1,12 @@
-import type { DisplaySettings, PoseItem, PracticeConfig, PracticeStats } from '../types/pose';
+import type {
+  DisplaySettings,
+  HandPosePreset,
+  PoseDetail,
+  PoseItem,
+  PracticeConfig,
+  PracticeStats,
+  PropKind,
+} from '../types/pose';
 import { cloneRotations, createNeutralRotations } from './poseMath';
 
 const DB_NAME = 'pose-studio-db';
@@ -106,6 +114,33 @@ function isValidVec3(v: unknown): v is [number, number, number] {
   );
 }
 
+const HAND_POSES: HandPosePreset[] = ['relaxed', 'grace', 'open', 'fist', 'grip', 'point'];
+const PROP_KINDS: PropKind[] = ['seat', 'rail', 'bar', 'sword', 'swords', 'spear', 'club', 'bow'];
+
+function parseCurls(v: unknown): number[] | null {
+  if (!Array.isArray(v) || v.length !== 15) return null;
+  if (!v.every((n) => typeof n === 'number' && Number.isFinite(n))) return null;
+  return v.map((n: number) => Math.max(-0.6, Math.min(2, n)));
+}
+
+function parseDetail(raw: unknown): PoseDetail | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const detail: PoseDetail = {};
+  if (obj.fingers && typeof obj.fingers === 'object') {
+    const f = obj.fingers as Record<string, unknown>;
+    const left = parseCurls(f.left);
+    const right = parseCurls(f.right);
+    if (left && right) detail.fingers = { left, right };
+  }
+  if (typeof obj.lift === 'number' && Number.isFinite(obj.lift) && obj.lift > 0) {
+    detail.lift = Math.min(2, obj.lift);
+  }
+  const prop = PROP_KINDS.find((kind) => kind === obj.prop);
+  if (prop) detail.prop = prop;
+  return Object.keys(detail).length > 0 ? detail : undefined;
+}
+
 export function parseImportedPosesJson(jsonText: string): PoseItem[] {
   const parsed = JSON.parse(jsonText) as { poses?: unknown } | unknown[];
   const rawList = Array.isArray(parsed)
@@ -167,6 +202,8 @@ export function parseImportedPosesJson(jsonText: string): PoseItem[] {
       category,
       tags,
       rotations: base,
+      handPose: HAND_POSES.find((h) => h === obj.handPose),
+      detail: parseDetail(obj.detail),
       camera,
       thumbnail: typeof obj.thumbnail === 'string' ? obj.thumbnail : undefined,
       createdAt: typeof obj.createdAt === 'number' ? obj.createdAt : Date.now(),

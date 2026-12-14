@@ -3,12 +3,12 @@ import { FolderUp, Sun, User } from 'lucide-react';
 import type {
   DisplaySettings,
   LightPreset,
-  ModelPreset,
   MorphSettings,
   OverlayGridType,
   RenderStyle,
   StudioBackground,
 } from '../types/pose';
+import { BODY_PRESETS, FEMALE_BODY, MALE_BODY, matchesMorphs } from '../data/bodyPresets';
 
 interface DisplayPanelProps {
   display: DisplaySettings;
@@ -28,41 +28,6 @@ const LIGHT_PRESETS: Array<{
   { id: 'top', label: 'レンブラント', azimuth: 22, elevation: 72, contrast: 0.72 },
   { id: 'dramatic', label: '強コントラスト', azimuth: -62, elevation: 26, contrast: 0.9 },
   { id: 'rim', label: '逆光・リム', azimuth: 155, elevation: 30, contrast: 0.76 },
-];
-
-const MORPH_PRESETS: Array<{ label: string; morphs: MorphSettings }> = [
-  {
-    label: '標準',
-    morphs: { gender: 0, muscle: 0.2, weight: 0, height: 0, age: 0, idealProportions: 0.35 },
-  },
-  {
-    label: '男性',
-    morphs: { gender: 0.85, muscle: 0.35, weight: 0, height: 0.15, age: 0, idealProportions: 0.45 },
-  },
-  {
-    label: '女性',
-    morphs: { gender: -0.9, muscle: 0.05, weight: -0.05, height: -0.1, age: 0, idealProportions: 0.4 },
-  },
-  {
-    label: 'マッチョ',
-    morphs: { gender: 1.0, muscle: 0.9, weight: 0.05, height: 0.25, age: 0, idealProportions: 0.55 },
-  },
-  {
-    label: 'スリム',
-    morphs: { gender: -0.35, muscle: -0.2, weight: -0.7, height: 0.2, age: -0.1, idealProportions: 0.6 },
-  },
-  {
-    label: 'ふくよか',
-    morphs: { gender: 0, muscle: -0.15, weight: 0.75, height: 0, age: 0, idealProportions: 0 },
-  },
-  {
-    label: '少年・少女',
-    morphs: { gender: -0.1, muscle: -0.25, weight: -0.2, height: -0.65, age: -0.75, idealProportions: 0 },
-  },
-  {
-    label: '長身モデル',
-    morphs: { gender: 0, muscle: 0.15, weight: -0.25, height: 0.85, age: 0, idealProportions: 0.9 },
-  },
 ];
 
 function SunDirectionPad({
@@ -153,6 +118,52 @@ export function DisplayPanel({
     });
   };
 
+  const isRealistic = display.modelPreset === 'realistic';
+  const { gender } = display.morphs;
+  const modelChoices: Array<{
+    label: string;
+    hint: string;
+    active: boolean;
+    patch: Partial<DisplaySettings>;
+  }> = [
+    {
+      label: 'リアル男性',
+      hint: '体型を細かく変えられる',
+      active: isRealistic && gender > 0,
+      patch: { modelPreset: 'realistic', ...(gender > 0 ? {} : { morphs: { ...MALE_BODY } }) },
+    },
+    {
+      label: 'リアル女性',
+      hint: '体型を細かく変えられる',
+      active: isRealistic && gender < 0,
+      patch: { modelPreset: 'realistic', ...(gender < 0 ? {} : { morphs: { ...FEMALE_BODY } }) },
+    },
+    {
+      label: '筋肉模型',
+      hint: '筋肉と骨を立体で見る',
+      active: display.modelPreset === 'ecorche',
+      patch: { modelPreset: 'ecorche' },
+    },
+    {
+      label: 'ブロック人形',
+      hint: '箱と円柱で面をつかむ',
+      active: display.modelPreset === 'blocks',
+      patch: { modelPreset: 'blocks' },
+    },
+    {
+      label: 'マネキン男',
+      hint: '関節の区切りが見える',
+      active: display.modelPreset === 'mannequin-male',
+      patch: { modelPreset: 'mannequin-male' },
+    },
+    {
+      label: 'マネキン女',
+      hint: '関節の区切りが見える',
+      active: display.modelPreset === 'mannequin-female',
+      patch: { modelPreset: 'mannequin-female' },
+    },
+  ];
+
   return (
     <div className="space-y-5">
       {/* 3D Model Selection */}
@@ -184,40 +195,20 @@ export function DisplayPanel({
         </div>
 
         <div className="grid grid-cols-2 gap-1.5">
-          <button
-            type="button"
-            onClick={() => onUpdate({ modelPreset: 'blocks' })}
-            className={`col-span-2 flex items-center justify-between rounded-xl border px-3 py-2 text-xs font-semibold transition ${
-              display.modelPreset === 'blocks'
-                ? 'border-indigo-500 bg-indigo-50 text-indigo-700'
-                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-            }`}
-          >
-            <span>立体ブロック人形（面の向き・顔の十字線）</span>
-            <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
-              即表示・0KB
-            </span>
-          </button>
-
-          {(
-            [
-              { id: 'realistic', label: 'リアル人体' },
-              { id: 'ecorche', label: '立体エコルシェ' },
-              { id: 'mannequin-male', label: 'マネキン男' },
-              { id: 'mannequin-female', label: 'マネキン女' },
-            ] as Array<{ id: ModelPreset; label: string }>
-          ).map((item) => (
+          {modelChoices.map((item) => (
             <button
-              key={item.id}
+              key={item.label}
               type="button"
-              onClick={() => onUpdate({ modelPreset: item.id })}
-              className={`rounded-xl border py-2 text-xs font-semibold transition ${
-                display.modelPreset === item.id
+              aria-pressed={item.active}
+              onClick={() => onUpdate(item.patch)}
+              className={`rounded-xl border px-2 py-2 text-left transition ${
+                item.active
                   ? 'border-indigo-500 bg-indigo-50 text-indigo-700'
                   : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
               }`}
             >
-              {item.label}
+              <span className="block text-xs font-semibold">{item.label}</span>
+              <span className="block text-[10px] text-slate-500">{item.hint}</span>
             </button>
           ))}
         </div>
@@ -237,13 +228,17 @@ export function DisplayPanel({
             <span className="text-[10px] text-slate-400">92モーフ連動</span>
           </div>
 
-          <div className="grid grid-cols-4 gap-1.5">
-            {MORPH_PRESETS.map((preset) => (
+          <div className="grid grid-cols-3 gap-1.5">
+            {BODY_PRESETS.map((preset) => (
               <button
-                key={preset.label}
+                key={preset.id}
                 type="button"
                 onClick={() => onUpdate({ morphs: { ...preset.morphs } })}
-                className="rounded-lg border border-slate-200 bg-slate-50 py-1.5 text-[10px] font-medium text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
+                className={`rounded-lg border py-1.5 text-[11px] font-medium transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 ${
+                  matchesMorphs(preset.morphs, display.morphs)
+                    ? 'border-indigo-400 bg-indigo-50 text-indigo-700'
+                    : 'border-slate-200 bg-slate-50 text-slate-700'
+                }`}
               >
                 {preset.label}
               </button>
@@ -416,6 +411,7 @@ export function DisplayPanel({
             { key: 'grayscale', label: 'モノクロ陰影' },
             { key: 'showFloorGrid', label: '床グリッド' },
             { key: 'showCenterLine', label: '正中線・重心' },
+            { key: 'showProps', label: '椅子・小道具' },
           ].map((item) => {
             const active = Boolean(display[item.key as keyof DisplaySettings]);
             return (

@@ -16,10 +16,13 @@ import type {
   CanvasInteractionMode,
   DisplaySettings,
   EditToolMode,
+  HandPosePreset,
   PhotoOverlayMode,
+  PoseDetail,
   StudioBackground,
 } from '../types/pose';
 import { BONE_LIST, clamp, cloneRotations } from '../lib/poseMath';
+import { fitViewToPoints, viewDirection, type ViewFit, type ViewInsets } from '../lib/cameraFraming';
 import {
   loadHumanoidRig,
   type HumanoidRigInstance,
@@ -43,11 +46,30 @@ export type CameraPreset =
   | 'low'
   | 'reset';
 
+/** A pose as the 3D view needs it. */
+export interface PoseView {
+  rotations: BoneRotations;
+  handPose: HandPosePreset;
+  detail?: PoseDetail;
+}
+
+/** Height in CSS pixels covered by toolbars at the top and bottom of the viewport. */
+export interface ViewportUiInsets {
+  top: number;
+  bottom: number;
+}
+
 export interface Viewport3DHandle {
   captureThumbnail: () => string;
   exportReferencePng: () => string;
   setCameraPreset: (preset: CameraPreset) => void;
-  setRandomCamera: (elevationMode: 'level' | 'dynamic') => void;
+  /**
+   * Pass the pose that is about to be shown: React applies it later, and framing the pose that is
+   * still on screen would cut off the next one.
+   */
+  setRandomCamera: (elevationMode: 'level' | 'dynamic', pose?: PoseView) => void;
+  /** Keeps the viewing direction and fits the whole pose into the free screen area. */
+  framePose: (pose?: PoseView) => void;
   flipCameraMirror: () => void;
   getCameraState: () => CameraState;
   applyCameraState: (state: CameraState) => void;
@@ -55,6 +77,8 @@ export interface Viewport3DHandle {
 
 interface Viewport3DProps {
   rotations: BoneRotations;
+  detail?: PoseDetail;
+  uiInsets: ViewportUiInsets;
   animatePoseTransition: boolean;
   display: DisplaySettings;
   selectedBone: BoneName | null;
@@ -96,13 +120,16 @@ function focalLengthToVerticalFov(focalLengthMm: number): number {
   return THREE.MathUtils.radToDeg(2 * Math.atan(12 / Math.max(focalLengthMm, 12)));
 }
 
-function getIdealDistanceForFov(fovDeg: number, aspect: number): number {
-  const halfTan = Math.tan(THREE.MathUtils.degToRad(fovDeg) * 0.5);
-  const baseHalfHeight = 1.08;
-  const distByHeight = baseHalfHeight / Math.max(halfTan, 0.1);
-  const narrowBoost = aspect < 0.82 ? Math.min(1.65, 0.85 / Math.max(aspect, 0.35)) : 1.0;
-  return THREE.MathUtils.clamp(distByHeight * narrowBoost, 1.5, 12.0);
-}
+const CAMERA_PRESETS: Record<CameraPreset, [azimuthDeg: number, elevationDeg: number]> = {
+  front: [0, 8],
+  back: [180, 8],
+  left: [90, 8],
+  right: [-90, 8],
+  threeQuarter: [30, 12],
+  high: [28, 46],
+  low: [-22, -20],
+  reset: [20, 10],
+};
 
 interface IKPinObjects {
   group: THREE.Group;
@@ -176,6 +203,8 @@ function createIKPins(): IKPinObjects {
 export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function Viewport3D(
   {
     rotations,
+    detail,
+    uiInsets,
     animatePoseTransition,
     display,
     selectedBone,
@@ -221,6 +250,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     targetQuats: Record<BoneName, THREE.Quaternion>;
     animating: boolean;
     animStartTime: number;
+    currentLift: number;
+    startLift: number;
+    /** True while the camera is where framing put it, i.e. the user has not moved it since. */
+    autoFramed: boolean;
     isDraggingGizmo: boolean;
     needsRender: boolean;
   } | null>(null);
@@ -229,6 +262,14 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
   displayRef.current = display;
   const rotationsRef = useRef(rotations);
   rotationsRef.current = rotations;
+  const detailRef = useRef(detail);
+  detailRef.current = detail;
+  const uiInsetsRef = useRef(uiInsets);
+  uiInsetsRef.current = uiInsets;
+  /** Framing requested before the model was loaded */
+  const pendingFrameRef = useRef<{ dir: THREE.Vector3; pose?: PoseView } | null>({
+    dir: viewDirection(...CAMERA_PRESETS.reset),
+  });
   const selectedBoneRef = useRef(selectedBone);
   selectedBoneRef.current = selectedBone;
   const editToolModeRef = useRef(editToolMode);
@@ -298,6 +339,52 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     }
   };
 
+  const measure = (rig: HumanoidRigInstance, pose?: PoseView): THREE.Vector3[] =>
+    rig.measurePose(
+      pose?.rotations ?? rotationsRef.current,
+      pose?.handPose ?? displayRef.current.handPose,
+      pose ? pose.detail : detailRef.current,
+    );
+
+  const placeCamera = (fit: ViewFit) => {
+    const s = sceneRef.current;
+    if (!s) return;
+    s.camera.position.copy(fit.position);
+    s.controls.target.copy(fit.target);
+    // Flush leftover orbit damping, otherwise the camera drifts away from the fitted position
+    s.controls.enableDamping = false;
+    s.controls.update();
+    s.controls.enableDamping = true;
+    s.autoFramed = true;
+    s.needsRender = true;
+  };
+
+  const frameView = (dir: THREE.Vector3, pose?: PoseView) => {
+    const s = sceneRef.current;
+    if (!s?.rig) {
+      pendingFrameRef.current = { dir: dir.clone(), pose };
+      return;
+    }
+    const height = Math.max(1, s.renderer.domElement.clientHeight);
+    const px = uiInsetsRef.current;
+    // On very short viewports the toolbars would leave no room at all
+    const scale = Math.min(1, 0.42 / Math.max(0.01, (px.top + px.bottom) / height));
+    const insets: ViewInsets = {
+      top: (px.top * scale) / height + 0.02,
+      bottom: (px.bottom * scale) / height + 0.02,
+      left: 0.05,
+      right: 0.05,
+    };
+    const fit = fitViewToPoints(measure(s.rig, pose), dir, s.camera.fov, s.camera.aspect, insets);
+    if (fit) placeCamera(fit);
+  };
+
+  const currentViewDir = (): THREE.Vector3 => {
+    const s = sceneRef.current;
+    if (!s) return viewDirection(...CAMERA_PRESETS.reset);
+    return s.camera.position.clone().sub(s.controls.target).normalize();
+  };
+
   const captureCleanImage = (mode: 'square-thumb' | 'full-png'): string => {
     const s = sceneRef.current;
     if (!s || !s.rig) return '';
@@ -313,7 +400,21 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     s.ikPins.group.visible = false;
     s.transformControls.detach();
     s.scene.background = new THREE.Color(BG_HEX[displayRef.current.studioBackground]);
-    s.renderer.render(s.scene, s.camera);
+    let renderCamera = s.camera;
+    if (mode === 'square-thumb') {
+      const insets: ViewInsets = { top: 0.06, bottom: 0.06, left: 0.06, right: 0.06 };
+      const fit = fitViewToPoints(measure(s.rig), currentViewDir(), s.camera.fov, 1, insets);
+      if (fit) {
+        // Rendered with a square projection into the full canvas and unstretched by drawImage below
+        renderCamera = s.camera.clone();
+        renderCamera.aspect = 1;
+        renderCamera.position.copy(fit.position);
+        renderCamera.lookAt(fit.target);
+        renderCamera.updateProjectionMatrix();
+        renderCamera.updateMatrixWorld(true);
+      }
+    }
+    s.renderer.render(s.scene, renderCamera);
 
     const canvas = s.renderer.domElement;
     let dataUrl = '';
@@ -321,20 +422,14 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     if (mode === 'full-png') {
       dataUrl = canvas.toDataURL('image/png');
     } else {
-      const w = canvas.width;
-      const h = canvas.height;
-      const side = Math.min(w, h);
-      const sx = Math.floor((w - side) / 2);
-      const sy = Math.floor((h - side) / 2);
-
       const thumb = document.createElement('canvas');
       thumb.width = 280;
       thumb.height = 280;
       const ctx = thumb.getContext('2d');
-      if (ctx && side > 0) {
+      if (ctx) {
         ctx.fillStyle = BG_CSS[displayRef.current.studioBackground];
         ctx.fillRect(0, 0, 280, 280);
-        ctx.drawImage(canvas, sx, sy, side, side, 0, 0, 280, 280);
+        ctx.drawImage(canvas, 0, 0, 280, 280);
         dataUrl = thumb.toDataURL('image/jpeg', 0.85);
       }
     }
@@ -354,73 +449,15 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     captureThumbnail: () => captureCleanImage('square-thumb'),
     exportReferencePng: () => captureCleanImage('full-png'),
 
-    setCameraPreset: (preset: CameraPreset) => {
-      const s = sceneRef.current;
-      if (!s) return;
-      const target = DEFAULT_TARGET.clone();
-      if (s.rig) {
-        const hipsPos = s.rig.getBoneWorldPosition('hips', new THREE.Vector3());
-        target.set(hipsPos.x, Math.max(0.55, Math.min(1.0, hipsPos.y)), hipsPos.z);
-      }
-      const dist = getIdealDistanceForFov(s.camera.fov, s.camera.aspect);
+    setCameraPreset: (preset: CameraPreset) => frameView(viewDirection(...CAMERA_PRESETS[preset])),
 
-      const angles: Record<CameraPreset, { azDeg: number; elDeg: number }> = {
-        front: { azDeg: 0, elDeg: 8 },
-        back: { azDeg: 180, elDeg: 8 },
-        left: { azDeg: 90, elDeg: 8 },
-        right: { azDeg: -90, elDeg: 8 },
-        threeQuarter: { azDeg: 30, elDeg: 12 },
-        high: { azDeg: 28, elDeg: 46 },
-        low: { azDeg: -22, elDeg: -20 },
-        reset: { azDeg: 20, elDeg: 10 },
-      };
-
-      const { azDeg, elDeg } = angles[preset];
-      const az = THREE.MathUtils.degToRad(azDeg);
-      const el = THREE.MathUtils.degToRad(elDeg);
-      const cosEl = Math.cos(el);
-      const offset = new THREE.Vector3(
-        Math.sin(az) * cosEl * dist,
-        Math.sin(el) * dist,
-        Math.cos(az) * cosEl * dist,
-      );
-
-      s.controls.target.copy(target);
-      s.camera.position.copy(target).add(offset);
-      s.controls.update();
-      s.needsRender = true;
+    setRandomCamera: (elevationMode: 'level' | 'dynamic', pose?: PoseView) => {
+      const elevation =
+        elevationMode === 'dynamic' ? -34 + Math.random() * 86 : -10 + Math.random() * 28;
+      frameView(viewDirection(Math.random() * 360, elevation), pose);
     },
 
-    setRandomCamera: (elevationMode: 'level' | 'dynamic') => {
-      const s = sceneRef.current;
-      if (!s) return;
-      const target = DEFAULT_TARGET.clone();
-      if (s.rig) {
-        const hipsPos = s.rig.getBoneWorldPosition('hips', new THREE.Vector3());
-        target.set(hipsPos.x, Math.max(0.55, Math.min(1.0, hipsPos.y)), hipsPos.z);
-      }
-      const dist = getIdealDistanceForFov(s.camera.fov, s.camera.aspect);
-
-      const azDeg = Math.random() * 360;
-      const elDeg =
-        elevationMode === 'dynamic'
-          ? -34 + Math.random() * 86
-          : -10 + Math.random() * 28;
-
-      const az = THREE.MathUtils.degToRad(azDeg);
-      const el = THREE.MathUtils.degToRad(elDeg);
-      const cosEl = Math.cos(el);
-      const offset = new THREE.Vector3(
-        Math.sin(az) * cosEl * dist,
-        Math.sin(el) * dist,
-        Math.cos(az) * cosEl * dist,
-      );
-
-      s.controls.target.copy(target);
-      s.camera.position.copy(target).add(offset);
-      s.controls.update();
-      s.needsRender = true;
-    },
+    framePose: (pose?: PoseView) => frameView(pendingFrameRef.current?.dir ?? currentViewDir(), pose),
 
     flipCameraMirror: () => {
       const s = sceneRef.current;
@@ -456,6 +493,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         s.camera.updateProjectionMatrix();
         callbacksRef.current.onFocalLengthSync?.(state.focalLength);
       }
+      pendingFrameRef.current = null;
+      s.autoFramed = false;
       s.camera.position.set(...state.position);
       s.controls.target.set(...state.target);
       s.controls.update();
@@ -479,14 +518,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
     const initFov = focalLengthToVerticalFov(displayRef.current.focalLength);
     const camera = new THREE.PerspectiveCamera(initFov, width / height, 0.08, 60);
-    const initDist = getIdealDistanceForFov(camera.fov, width / height);
-    const az = THREE.MathUtils.degToRad(20);
-    const el = THREE.MathUtils.degToRad(10);
-    camera.position.set(
-      Math.sin(az) * Math.cos(el) * initDist,
-      DEFAULT_TARGET.y + Math.sin(el) * initDist,
-      Math.cos(az) * Math.cos(el) * initDist,
-    );
+    camera.position
+      .copy(viewDirection(...CAMERA_PRESETS.reset))
+      .multiplyScalar(4.5)
+      .add(DEFAULT_TARGET);
 
     const renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -515,7 +550,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     controls.enableDamping = true;
     controls.dampingFactor = 0.085;
     controls.minDistance = 0.6;
-    controls.maxDistance = 12;
+    controls.maxDistance = 24;
     controls.maxPolarAngle = Math.PI * 0.94;
     controls.enabled = !cameraLockedRef.current;
     controls.update();
@@ -604,12 +639,19 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       targetQuats,
       animating: false,
       animStartTime: 0,
+      currentLift: detailRef.current?.lift ?? 0,
+      startLift: detailRef.current?.lift ?? 0,
+      autoFramed: false,
       isDraggingGizmo: false,
       needsRender: true,
     };
 
     controls.addEventListener('change', () => {
       if (sceneRef.current) sceneRef.current.needsRender = true;
+    });
+
+    controls.addEventListener('start', () => {
+      if (sceneRef.current) sceneRef.current.autoFramed = false;
     });
 
     transformControls.addEventListener('change', () => {
@@ -888,7 +930,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       );
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
-      if (sceneRef.current) sceneRef.current.needsRender = true;
+      if (sceneRef.current) {
+        sceneRef.current.needsRender = true;
+        if (sceneRef.current.autoFramed) frameView(currentViewDir());
+      }
     });
     ro.observe(container);
 
@@ -916,7 +961,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
           tmpEuler.setFromQuaternion(s.currentQuats[bone], 'XYZ');
           interpRotations[bone] = [tmpEuler.x, tmpEuler.y, tmpEuler.z];
         }
-        s.rig.applyPose(interpRotations, displayRef.current.handPose);
+        const targetLift = detailRef.current?.lift ?? 0;
+        s.currentLift = THREE.MathUtils.lerp(s.startLift, targetLift, eased);
+        s.rig.applyPose(interpRotations, displayRef.current.handPose, {
+          ...detailRef.current,
+          lift: s.currentLift,
+        });
         syncIKPinPositions(s.rig, s.ikPins);
         if (!s.isDraggingGizmo) {
           syncGizmoProxy(s.rig, s.transformControls, s.gizmoProxy);
@@ -951,6 +1001,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       if (sceneRef.current?.rig) {
         scene.remove(sceneRef.current.rig.root);
         scene.remove(sceneRef.current.rig.guideGroup);
+        scene.remove(sceneRef.current.rig.propGroup);
         sceneRef.current.rig.dispose();
       }
       for (const pin of Object.values(ikPins.pins)) {
@@ -992,6 +1043,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         studioBackground: displayRef.current.studioBackground,
         silhouette: displayRef.current.silhouette,
         grayscale: displayRef.current.grayscale,
+        showProps: displayRef.current.showProps,
         femaleWeight: Math.max(0, -displayRef.current.morphs.gender),
       },
       {
@@ -1019,21 +1071,30 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         if (s.rig) {
           s.scene.remove(s.rig.root);
           s.scene.remove(s.rig.guideGroup);
+          s.scene.remove(s.rig.propGroup);
           s.rig.dispose();
         }
 
         s.rig = rig;
         s.scene.add(rig.root);
         s.scene.add(rig.guideGroup);
+        s.scene.add(rig.propGroup);
 
+        rig.applyPose(rotationsRef.current, displayRef.current.handPose, detailRef.current);
         rig.applyMorphs(displayRef.current.morphs);
-        rig.applyPose(rotationsRef.current, displayRef.current.handPose);
         rig.setSelectedBone(selectedBoneRef.current);
         rig.setGuideVisible(displayRef.current.showCenterLine);
         syncIKPinPositions(rig, s.ikPins);
         syncGizmoProxy(rig, s.transformControls, s.gizmoProxy);
         s.animating = false;
         s.needsRender = true;
+        if (pendingFrameRef.current) {
+          const { dir, pose } = pendingFrameRef.current;
+          pendingFrameRef.current = null;
+          frameView(dir, pose);
+        } else if (s.autoFramed) {
+          frameView(currentViewDir());
+        }
 
         setModelLoading(false);
         setLoadProgress(null);
@@ -1070,6 +1131,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       studioBackground: display.studioBackground,
       silhouette: display.silhouette,
       grayscale: display.grayscale,
+      showProps: display.showProps,
       femaleWeight: Math.max(0, -display.morphs.gender),
     });
     s.needsRender = true;
@@ -1078,6 +1140,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     display.studioBackground,
     display.silhouette,
     display.grayscale,
+    display.showProps,
     display.morphs.gender,
   ]);
 
@@ -1125,7 +1188,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         e.set(x, y, z, 'XYZ');
         s.currentQuats[bone].setFromEuler(e);
       }
-      s.rig.applyPose(rotations, display.handPose);
+      s.currentLift = detail?.lift ?? 0;
+      s.rig.applyPose(rotations, display.handPose, detail);
       syncIKPinPositions(s.rig, s.ikPins);
       if (!s.isDraggingGizmo) {
         syncGizmoProxy(s.rig, s.transformControls, s.gizmoProxy);
@@ -1143,10 +1207,11 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       e.set(x, y, z, 'XYZ');
       s.targetQuats[bone].setFromEuler(e);
     }
+    s.startLift = s.currentLift;
     s.animStartTime = performance.now();
     s.animating = true;
     s.needsRender = true;
-  }, [rotations, animatePoseTransition, display.handPose]);
+  }, [rotations, detail, animatePoseTransition, display.handPose]);
 
   // Sync background, backdrop transparency, grids, guides, lighting, focal length
   useEffect(() => {
@@ -1197,7 +1262,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         const newDist = THREE.MathUtils.clamp(
           offset.length() * (oldHalfTan / newHalfTan),
           0.7,
-          14.0,
+          24.0,
         );
         s.camera.position.copy(s.controls.target).add(offset.normalize().multiplyScalar(newDist));
         s.controls.update();

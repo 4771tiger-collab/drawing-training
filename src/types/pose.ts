@@ -31,6 +31,29 @@ export interface CameraState {
   focalLength: number;
 }
 
+/** Curl angles in radians: thumb, index, middle, ring, pinky x three joints each. */
+export type FingerCurls = number[];
+
+/** Simple studio props that are fitted to the pose automatically. */
+export type PropKind =
+  | 'seat'
+  | 'rail'
+  | 'bar'
+  | 'sword'
+  | 'swords'
+  | 'spear'
+  | 'club'
+  | 'bow';
+
+/** Everything that belongs to a pose besides the 19 joint rotations. */
+export interface PoseDetail {
+  /** Per-hand finger curls. Without them the global hand preset is used. */
+  fingers?: { left: FingerCurls; right: FingerCurls };
+  /** Height of the lowest body point above the floor in metres (jumps, hanging). */
+  lift?: number;
+  prop?: PropKind;
+}
+
 export interface PoseItem {
   id: string;
   name: string;
@@ -38,6 +61,7 @@ export interface PoseItem {
   tags: string[];
   rotations: BoneRotations;
   handPose?: HandPosePreset;
+  detail?: PoseDetail;
   camera?: CameraState;
   thumbnail?: string;
   createdAt: number;
@@ -97,6 +121,7 @@ export interface DisplaySettings {
   silhouette: boolean;
   grayscale: boolean;
   showFloorGrid: boolean;
+  showProps: boolean;
   showCenterLine: boolean;
   overlayGrid: OverlayGridType;
   focalLength: number;
@@ -113,6 +138,8 @@ export interface PracticeConfig {
   randomAngle: boolean;
   angleElevationMode: 'level' | 'dynamic';
   randomMirror: boolean;
+  /** Alternates between the male and the female body (realistic model only) */
+  randomBody: boolean;
   restSec: number;
   soundEnabled: boolean;
 }

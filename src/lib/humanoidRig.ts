@@ -6,13 +6,23 @@ import type {
   HandPosePreset,
   ModelPreset,
   MorphSettings,
+  PoseDetail,
   RenderStyle,
   StudioBackground,
 } from '../types/pose';
 import { BONE_LIST, clamp } from './poseMath';
-import { quatFromYAndXHint } from './poseRetargeter';
+import {
+  calibrateRig,
+  normalizeBoneKey,
+  resolveFingerJoints,
+  type FingerJointRig,
+  type InternalSlot,
+} from './rigCalibration';
 import { assetUrl } from './assetUrl';
 import { buildBlockMannequinScene } from './blockMannequin';
+import { createBodySamples } from './bodySamples';
+import { PropRig, type GripInfo } from './poseProps';
+import { installSkinHelpers, type SkinHelpers } from './skinHelpers';
 
 export interface HumanoidVisualOptions {
   renderStyle: RenderStyle;
@@ -20,6 +30,7 @@ export interface HumanoidVisualOptions {
   silhouette: boolean;
   grayscale: boolean;
   femaleWeight?: number;
+  showProps?: boolean;
 }
 
 export interface HumanoidRigInstance {
@@ -27,10 +38,17 @@ export interface HumanoidRigInstance {
   modelRoot: THREE.Object3D;
   interactiveMeshes: THREE.Mesh[];
   guideGroup: THREE.Group;
+  propGroup: THREE.Group;
   hasMorphs: boolean;
   setSelectedBone: (bone: BoneName | null) => void;
   setGuideVisible: (visible: boolean) => void;
-  applyPose: (rotations: BoneRotations, handPose: HandPosePreset) => void;
+  applyPose: (rotations: BoneRotations, handPose: HandPosePreset, detail?: PoseDetail) => void;
+  /** World-space body surface points the rig would have in the given pose. The shown pose is kept. */
+  measurePose: (
+    rotations: BoneRotations,
+    handPose: HandPosePreset,
+    detail?: PoseDetail,
+  ) => THREE.Vector3[];
   applyMorphs: (morphs: MorphSettings) => void;
   updateVisuals: (options: HumanoidVisualOptions) => void;
   getBoneWorldPosition: (bone: BoneName, target?: THREE.Vector3) => THREE.Vector3;
@@ -39,63 +57,6 @@ export interface HumanoidRigInstance {
   updateGroundAndPlumb: () => void;
   dispose: () => void;
 }
-
-type InternalSlot =
-  | 'hips'
-  | 'spine01'
-  | 'spine02'
-  | 'spine03'
-  | 'neck'
-  | 'head'
-  | 'leftShoulder'
-  | 'leftUpperArm'
-  | 'leftLowerArm'
-  | 'leftHand'
-  | 'rightShoulder'
-  | 'rightUpperArm'
-  | 'rightLowerArm'
-  | 'rightHand'
-  | 'leftUpperLeg'
-  | 'leftLowerLeg'
-  | 'leftFoot'
-  | 'leftToe'
-  | 'rightUpperLeg'
-  | 'rightLowerLeg'
-  | 'rightFoot'
-  | 'rightToe';
-
-interface FingerJointRig {
-  bone: THREE.Object3D;
-  finger: 'thumb' | 'index' | 'middle' | 'ring' | 'pinky';
-  segment: 0 | 1 | 2;
-  bindLocalQ: THREE.Quaternion;
-  curlLocalAxis: THREE.Vector3;
-}
-
-const BONE_NAME_ALIASES: Record<InternalSlot, string[]> = {
-  hips: ['pelvis', 'hips', 'mixamorighips', 'hip', 'root_pelvis'],
-  spine01: ['spine_01', 'spine01', 'spine', 'mixamorigspine', 'spine1'],
-  spine02: ['spine_02', 'spine02', 'spine1', 'mixamorigspine1'],
-  spine03: ['spine_03', 'spine03', 'chest', 'upperchest', 'spine2', 'mixamorigspine2'],
-  neck: ['neck_01', 'neck', 'neck1', 'mixamorigneck'],
-  head: ['head', 'mixamorighead'],
-  leftShoulder: ['clavicle_l', 'leftshoulder', 'shoulder_l', 'mixamorigleftshoulder'],
-  leftUpperArm: ['upperarm_l', 'leftupperarm', 'leftarm', 'mixamorigleftarm'],
-  leftLowerArm: ['lowerarm_l', 'leftlowerarm', 'leftforearm', 'mixamorigleftforearm'],
-  leftHand: ['hand_l', 'lefthand', 'mixamoriglefthand'],
-  rightShoulder: ['clavicle_r', 'rightshoulder', 'shoulder_r', 'mixamorigrightshoulder'],
-  rightUpperArm: ['upperarm_r', 'rightupperarm', 'rightarm', 'mixamorigrightarm'],
-  rightLowerArm: ['lowerarm_r', 'rightlowerarm', 'rightforearm', 'mixamorigrightforearm'],
-  rightHand: ['hand_r', 'righthand', 'mixamorigrighthand'],
-  leftUpperLeg: ['thigh_l', 'leftupperleg', 'leftupleg', 'mixamorigleftupleg'],
-  leftLowerLeg: ['calf_l', 'leftlowerleg', 'leftleg', 'mixamorigleftleg'],
-  leftFoot: ['foot_l', 'leftfoot', 'mixamorigleftfoot'],
-  leftToe: ['ball_l', 'lefttoebase', 'toe_l', 'lefttoes', 'mixamoriglefttoebase'],
-  rightUpperLeg: ['thigh_r', 'rightupperleg', 'rightupleg', 'mixamorigrightupleg'],
-  rightLowerLeg: ['calf_r', 'rightlowerleg', 'rightleg', 'mixamorigrightleg'],
-  rightFoot: ['foot_r', 'rightfoot', 'mixamorigrightfoot'],
-  rightToe: ['ball_r', 'righttoebase', 'toe_r', 'righttoes', 'mixamorigrighttoebase'],
-};
 
 const PUBLIC_TO_INTERNAL_SLOT: Record<BoneName, InternalSlot> = {
   hips: 'hips',
@@ -300,9 +261,11 @@ export function computeMorphInfluences(
   morphs: MorphSettings,
   dictionary: Record<string, number>,
 ): Record<string, number> {
+  // Children's bodies carry no adult sex characteristics
+  const gender = morphs.gender * clamp((morphs.age + 0.7) / 0.4, 0, 1);
   const base: Record<string, number> = {
-    gender_female: clamp(-morphs.gender, 0, 1),
-    gender_male: clamp(morphs.gender, 0, 1),
+    gender_female: clamp(-gender, 0, 1),
+    gender_male: clamp(gender, 0, 1),
     muscle_min: clamp(-morphs.muscle, 0, 1),
     muscle_max: clamp(morphs.muscle, 0, 1),
     weight_min: clamp(-morphs.weight, 0, 1),
@@ -426,160 +389,6 @@ function createRealisticAnatomyMaterial(
   return mat;
 }
 
-function normalizeBoneKey(name: string): string {
-  return name.toLowerCase().replace(/[^a-z0-9_]/g, '');
-}
-
-function findBoneForSlot(
-  nodeMap: Map<string, THREE.Object3D>,
-  slot: InternalSlot,
-): THREE.Object3D | null {
-  const aliases = BONE_NAME_ALIASES[slot];
-  for (const alias of aliases) {
-    const found = nodeMap.get(normalizeBoneKey(alias));
-    if (found) return found;
-  }
-  for (const [key, obj] of nodeMap.entries()) {
-    for (const alias of aliases) {
-      if (key.endsWith(normalizeBoneKey(alias))) {
-        return obj;
-      }
-    }
-  }
-  return null;
-}
-
-function resolveFingerJoints(
-  handBone: THREE.Object3D | null,
-  sideSuffix: '_l' | '_r',
-  sideSign: 1 | -1,
-): FingerJointRig[] {
-  if (!handBone) return [];
-
-  const allDescendants = new Map<string, THREE.Object3D>();
-  handBone.traverse((obj) => {
-    if (obj !== handBone) {
-      allDescendants.set(normalizeBoneKey(obj.name), obj);
-    }
-  });
-
-  const findChildBone = (patterns: string[]): THREE.Object3D | null => {
-    for (const pat of patterns) {
-      const exact = allDescendants.get(normalizeBoneKey(pat));
-      if (exact) return exact;
-    }
-    for (const [key, obj] of allDescendants.entries()) {
-      if (patterns.some((p) => key.includes(normalizeBoneKey(p)))) return obj;
-    }
-    return null;
-  };
-
-  const middle01 = findChildBone([`middle_01${sideSuffix}`, 'middle1']);
-  const index01 = findChildBone([`index_01${sideSuffix}`, 'index1']);
-  const pinky01 = findChildBone([`pinky_01${sideSuffix}`, 'pinky1']);
-
-  const handPos = new THREE.Vector3();
-  handBone.getWorldPosition(handPos);
-
-  let palmInward = new THREE.Vector3(-sideSign, 0, 0);
-  if (middle01 && index01 && pinky01) {
-    const midPos = new THREE.Vector3();
-    const idxPos = new THREE.Vector3();
-    const pnkPos = new THREE.Vector3();
-    middle01.getWorldPosition(midPos);
-    index01.getWorldPosition(idxPos);
-    pinky01.getWorldPosition(pnkPos);
-
-    const handDir = midPos.clone().sub(handPos).normalize();
-    const indexToPinky = pnkPos.clone().sub(idxPos).normalize();
-    const rawNormal =
-      sideSign === 1
-        ? new THREE.Vector3().crossVectors(indexToPinky, handDir)
-        : new THREE.Vector3().crossVectors(handDir, indexToPinky);
-    if (rawNormal.lengthSq() > 0.05) {
-      palmInward = rawNormal.normalize();
-    }
-  }
-
-  const fingers: Array<FingerJointRig['finger']> = ['thumb', 'index', 'middle', 'ring', 'pinky'];
-  const joints: FingerJointRig[] = [];
-
-  for (const finger of fingers) {
-    for (const seg of [0, 1, 2] as const) {
-      const segNum = `0${seg + 1}`;
-      const altNum = `${seg + 1}`;
-      const bone = findChildBone([
-        `${finger}_${segNum}${sideSuffix}`,
-        `${finger}${altNum}${sideSuffix}`,
-        `${finger}${altNum}`,
-      ]);
-      if (!bone) continue;
-
-      const boneWorldPos = new THREE.Vector3();
-      const boneWorldQ = new THREE.Quaternion();
-      bone.getWorldPosition(boneWorldPos);
-      bone.getWorldQuaternion(boneWorldQ);
-
-      let fingerDir: THREE.Vector3 | null = null;
-      const firstChildBone = bone.children.find((c) => c.type === 'Bone' || c.children.length >= 0);
-      if (firstChildBone) {
-        const childPos = new THREE.Vector3();
-        firstChildBone.getWorldPosition(childPos);
-        const diff = childPos.sub(boneWorldPos);
-        if (diff.lengthSq() > 1e-5) {
-          fingerDir = diff.normalize();
-        }
-      }
-      if (!fingerDir && bone.parent) {
-        const parentPos = new THREE.Vector3();
-        bone.parent.getWorldPosition(parentPos);
-        const diff = boneWorldPos.clone().sub(parentPos);
-        if (diff.lengthSq() > 1e-5) fingerDir = diff.normalize();
-      }
-      if (!fingerDir) {
-        fingerDir = new THREE.Vector3(0, -1, 0);
-      }
-
-      const targetInward =
-        finger === 'thumb' && index01
-          ? palmInward
-              .clone()
-              .multiplyScalar(0.75)
-              .addScaledVector(
-                new THREE.Vector3()
-                  .copy(index01.getWorldPosition(new THREE.Vector3()))
-                  .sub(boneWorldPos)
-                  .normalize(),
-                0.45,
-              )
-              .normalize()
-          : palmInward;
-
-      let curlWorldAxis = new THREE.Vector3().crossVectors(fingerDir, targetInward);
-      if (curlWorldAxis.lengthSq() < 1e-4) {
-        curlWorldAxis = new THREE.Vector3(0, 0, 1);
-      } else {
-        curlWorldAxis.normalize();
-      }
-
-      const curlLocalAxis = curlWorldAxis
-        .clone()
-        .applyQuaternion(boneWorldQ.clone().invert())
-        .normalize();
-
-      joints.push({
-        bone,
-        finger,
-        segment: seg,
-        bindLocalQ: bone.quaternion.clone(),
-        curlLocalAxis,
-      });
-    }
-  }
-
-  return joints;
-}
-
 const HAND_CURL_ANGLES: Record<
   HandPosePreset,
   Record<FingerJointRig['finger'], [number, number, number]>
@@ -626,6 +435,37 @@ const HAND_CURL_ANGLES: Record<
     ring: [1.32, 1.5, 1.05],
     pinky: [1.28, 1.45, 1.0],
   },
+};
+
+/** [arm elevation, collarbone elevation] in radians; -PI/2 is a hanging arm, 0 a horizontal one. */
+const CLAVICLE_RHYTHM: Array<[number, number]> = [
+  [-Math.PI / 2, -0.17],
+  [-0.84, -0.06],
+  [0, 0.14],
+  [Math.PI / 2, 0.52],
+];
+
+function interpolate(x: number, table: Array<[number, number]>): number {
+  for (let i = 1; i < table.length; i++) {
+    const [x1, y1] = table[i];
+    if (x <= x1 || i === table.length - 1) {
+      const [x0, y0] = table[i - 1];
+      return y0 + (y1 - y0) * clamp((x - x0) / (x1 - x0), 0, 1);
+    }
+  }
+  return 0;
+}
+
+const FINGER_ORDER: Array<FingerJointRig['finger']> = ['thumb', 'index', 'middle', 'ring', 'pinky'];
+
+/** Meshes that never define the body outline. */
+const NON_BODY_MESH = /eye|teeth|tongue|ecorche_skeleton/;
+
+const EMPTY_PROP_INPUT = {
+  pelvisPoints: [],
+  forearmPoints: [],
+  forward: new THREE.Vector3(0, 0, 1),
+  grips: { left: null, right: null },
 };
 
 export async function loadHumanoidRig(
@@ -682,181 +522,24 @@ export async function loadHumanoidRig(
     modelRoot.updateMatrixWorld(true);
   }
 
-  // Collect bone / node lookup map
-  const nodeMap = new Map<string, THREE.Object3D>();
-  modelRoot.traverse((obj) => {
-    if (obj.name) {
-      const k = normalizeBoneKey(obj.name);
-      if (!nodeMap.has(k)) nodeMap.set(k, obj);
-    }
-  });
-
-  const slotBones: Partial<Record<InternalSlot, THREE.Object3D>> = {};
-  (Object.keys(BONE_NAME_ALIASES) as InternalSlot[]).forEach((slot) => {
-    const found = findBoneForSlot(nodeMap, slot);
-    if (found) slotBones[slot] = found;
-  });
-
-  // Measure bind-pose world transforms and compute universal calibration offsets O(b)
-  modelRoot.updateMatrixWorld(true);
-  const bindWorldPos = new Map<InternalSlot, THREE.Vector3>();
-  const bindWorldQuat = new Map<InternalSlot, THREE.Quaternion>();
-
-  for (const [slot, bone] of Object.entries(slotBones) as Array<[InternalSlot, THREE.Object3D]>) {
-    bindWorldPos.set(slot, bone.getWorldPosition(new THREE.Vector3()));
-    bindWorldQuat.set(slot, bone.getWorldQuaternion(new THREE.Quaternion()));
-  }
-
-  const getBindDir = (from: InternalSlot, to: InternalSlot): THREE.Vector3 | null => {
-    const a = bindWorldPos.get(from);
-    const b = bindWorldPos.get(to);
-    if (!a || !b) return null;
-    const diff = b.clone().sub(a);
-    return diff.lengthSq() > 1e-5 ? diff.normalize() : null;
-  };
-
-  const bindPoseSpaceWorldQ = new Map<InternalSlot, THREE.Quaternion>();
-  for (const s of [
-    'hips',
-    'spine01',
-    'spine02',
-    'spine03',
-    'neck',
-    'head',
-    'leftShoulder',
-    'rightShoulder',
-    'leftFoot',
-    'leftToe',
-    'rightFoot',
-    'rightToe',
-  ] as InternalSlot[]) {
-    bindPoseSpaceWorldQ.set(s, new THREE.Quaternion());
-  }
-
-  // Calibrate XY elevation of clavicles (A-pose vs T-pose) while preserving bind Z protraction
-  for (const [shSlot, uaSlot, sideSign] of [
-    ['leftShoulder', 'leftUpperArm', 1],
-    ['rightShoulder', 'rightUpperArm', -1],
-  ] as const) {
-    const cDir = getBindDir(shSlot, uaSlot);
-    if (cDir) {
-      const cDirXY = new THREE.Vector3(cDir.x, cDir.y, 0);
-      if (cDirXY.lengthSq() > 1e-4) {
-        cDirXY.normalize();
-        const neutralXY = new THREE.Vector3(sideSign * 0.996, -0.085, 0).normalize();
-        bindPoseSpaceWorldQ.set(shSlot, new THREE.Quaternion().setFromUnitVectors(neutralXY, cDirXY));
-      }
-    }
-  }
-
-  const findHandChild = (handBone: THREE.Object3D | undefined, suffix: '_l' | '_r', key: string) => {
-    if (!handBone) return undefined;
-    let found: THREE.Object3D | undefined;
-    const targetA = normalizeBoneKey(`${key}_01${suffix}`);
-    const targetB = normalizeBoneKey(`${key}1${suffix}`);
-    handBone.traverse((obj) => {
-      if (found || obj === handBone) return;
-      const k = normalizeBoneKey(obj.name);
-      if (k === targetA || k === targetB || k.includes(targetA)) {
-        found = obj;
-      }
-    });
-    return found;
-  };
-
-  const calibrateArmSide = (
-    upperSlot: 'leftUpperArm' | 'rightUpperArm',
-    lowerSlot: 'leftLowerArm' | 'rightLowerArm',
-    handSlot: 'leftHand' | 'rightHand',
-    sideSign: 1 | -1,
-  ) => {
-    const uDir = getBindDir(upperSlot, lowerSlot) ?? new THREE.Vector3(sideSign, -0.5, 0).normalize();
-    const lDir = getBindDir(lowerSlot, handSlot);
-    const sfx: '_l' | '_r' = sideSign === 1 ? '_l' : '_r';
-    const handObj = slotBones[handSlot];
-    const handPos = bindWorldPos.get(handSlot);
-    const idxPos = findHandChild(handObj, sfx, 'index')?.getWorldPosition(new THREE.Vector3());
-    const midPos = findHandChild(handObj, sfx, 'middle')?.getWorldPosition(new THREE.Vector3());
-    const pnkPos = findHandChild(handObj, sfx, 'pinky')?.getWorldPosition(new THREE.Vector3());
-
-    let handX: THREE.Vector3 | null = null;
-    let handDir = lDir ?? uDir;
-    if (handPos && idxPos && midPos && pnkPos) {
-      const hDiff = midPos.clone().sub(handPos);
-      const wDiff = pnkPos.clone().sub(idxPos);
-      if (hDiff.lengthSq() > 1e-5 && wDiff.lengthSq() > 1e-5) {
-        handDir = hDiff.normalize();
-        const idxToPnk = wDiff.normalize();
-        const palmIn =
-          sideSign === 1
-            ? new THREE.Vector3().crossVectors(idxToPnk, handDir)
-            : new THREE.Vector3().crossVectors(handDir, idxToPnk);
-        if (palmIn.lengthSq() > 0.05) {
-          handX = palmIn.normalize().multiplyScalar(-sideSign);
-        }
-      }
-    }
-
-    let hingeX: THREE.Vector3;
-    if (lDir) {
-      const cross = new THREE.Vector3().crossVectors(uDir, lDir);
-      if (cross.length() > 0.12) {
-        hingeX = cross.normalize().negate();
-      } else if (handX) {
-        hingeX = handX.clone();
-      } else {
-        const qSwing = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, -1, 0), uDir);
-        hingeX = new THREE.Vector3(1, 0, 0).applyQuaternion(qSwing);
-      }
-    } else if (handX) {
-      hingeX = handX.clone();
-    } else {
-      const qSwing = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, -1, 0), uDir);
-      hingeX = new THREE.Vector3(1, 0, 0).applyQuaternion(qSwing);
-    }
-
-    const uSpaceQ = quatFromYAndXHint(uDir.clone().negate(), hingeX);
-    const lowerHint = handX ?? hingeX;
-    const lSpaceQ = lDir ? quatFromYAndXHint(lDir.clone().negate(), lowerHint) : uSpaceQ.clone();
-    const hSpaceQ = quatFromYAndXHint(handDir.clone().negate(), lowerHint);
-
-    bindPoseSpaceWorldQ.set(upperSlot, uSpaceQ);
-    bindPoseSpaceWorldQ.set(lowerSlot, lSpaceQ);
-    bindPoseSpaceWorldQ.set(handSlot, hSpaceQ);
-  };
-
-  calibrateArmSide('leftUpperArm', 'leftLowerArm', 'leftHand', 1);
-  calibrateArmSide('rightUpperArm', 'rightLowerArm', 'rightHand', -1);
-
-  const calibrateLegSide = (
-    upperSlot: 'leftUpperLeg' | 'rightUpperLeg',
-    lowerSlot: 'leftLowerLeg' | 'rightLowerLeg',
-    footSlot: 'leftFoot' | 'rightFoot',
-  ) => {
-    const uDir = getBindDir(upperSlot, lowerSlot) ?? new THREE.Vector3(0, -1, 0);
-    const lDir = getBindDir(lowerSlot, footSlot) ?? uDir;
-    const uSwing = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, -1, 0), uDir);
-    const lSwing = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, -1, 0), lDir);
-    bindPoseSpaceWorldQ.set(upperSlot, uSwing);
-    bindPoseSpaceWorldQ.set(lowerSlot, lSwing);
-  };
-
-  calibrateLegSide('leftUpperLeg', 'leftLowerLeg', 'leftFoot');
-  calibrateLegSide('rightUpperLeg', 'rightLowerLeg', 'rightFoot');
-
-  const boneOffset = new Map<InternalSlot, THREE.Quaternion>();
-  for (const slot of Object.keys(slotBones) as InternalSlot[]) {
-    const bq = bindWorldQuat.get(slot);
-    const sp = bindPoseSpaceWorldQ.get(slot);
-    if (bq && sp) {
-      boneOffset.set(slot, sp.clone().invert().multiply(bq));
-    }
-  }
+  const { slotBones, boneOffset } = calibrateRig(modelRoot);
 
   const fingerJoints: FingerJointRig[] = [
     ...resolveFingerJoints(slotBones.leftHand ?? null, '_l', 1),
     ...resolveFingerJoints(slotBones.rightHand ?? null, '_r', -1),
   ];
+
+  // Smooth out plain 4-bone skinning on organic bodies. Segmented mannequins are rigid by design.
+  let skinHelpers: SkinHelpers | null = null;
+  if (preset === 'realistic' || preset === 'ecorche' || preset === 'custom') {
+    const skinnedMeshes: THREE.SkinnedMesh[] = [];
+    modelRoot.traverse((obj) => {
+      const mesh = obj as THREE.SkinnedMesh;
+      if (mesh.isSkinnedMesh && mesh.skeleton?.bones.length) skinnedMeshes.push(mesh);
+    });
+    skinHelpers = installSkinHelpers(skinnedMeshes, slotBones);
+    modelRoot.updateMatrixWorld(true);
+  }
 
   // Track meshes, original materials (apply MakeHuman glTF tint extras), morphs & rest skeleton
   const meshInfos: Array<{
@@ -1086,6 +769,7 @@ export async function loadHumanoidRig(
     0.68,
     'pose-studio-muscle-red-v1',
   );
+  let disposed = false;
   let anatomyTexturesBound = false;
   let anatomyLoadingStarted = false;
 
@@ -1197,7 +881,6 @@ export async function loadHumanoidRig(
   let selectedBone: BoneName | null = null;
   let guidesVisible = false;
   let currentVisuals: HumanoidVisualOptions = { ...initialVisuals };
-  let disposed = false;
 
   const applyVisualMaterials = () => {
     if (disposed) return;
@@ -1206,6 +889,8 @@ export async function loadHumanoidRig(
       femaleUniform.value = clamp(femaleWeight, 0, 1);
     }
 
+    props.group.visible = currentVisuals.showProps !== false;
+    props.setDark(studioBackground === 'dark');
     silhouetteMat.color.setHex(studioBackground === 'dark' ? 0x04060a : 0x111827);
 
     const isAnatomyTex = renderStyle === 'muscle-color' || renderStyle === 'muscle-red';
@@ -1394,11 +1079,49 @@ export async function loadHumanoidRig(
     actualWorldMap.set(slot, desiredActualWorldQ);
   };
 
-  const applyPose = (rotations: BoneRotations, handPose: HandPosePreset) => {
+  /**
+   * The collarbone follows the arm: it sinks while the arm hangs and climbs when the arm goes overhead.
+   * Without it a raised arm tears the armpit and a hanging arm leaves the shoulder square.
+   */
+  const clavicleWorldQuat = (
+    side: 'left' | 'right',
+    shoulder: BoneRotations['leftShoulder'],
+  ): THREE.Quaternion => {
+    const sign = side === 'left' ? 1 : -1;
+    // A copy: IK and gizmos must keep seeing the posed shoulder, not this visual correction
+    const shoulderQ = unifiedWorldQuats[side === 'left' ? 'leftShoulder' : 'rightShoulder'].clone();
+    if (!skinHelpers) return shoulderQ;
+    const armQ = unifiedWorldQuats[side === 'left' ? 'leftUpperArm' : 'rightUpperArm'];
+    const chestInv = unifiedWorldQuats.chest.clone().invert();
+    const armDir = new THREE.Vector3(0, -1, 0).applyQuaternion(armQ).applyQuaternion(chestInv);
+    const elevation = Math.asin(clamp(armDir.y, -1, 1));
+    const wanted = interpolate(elevation, CLAVICLE_RHYTHM);
+    const posed = new THREE.Vector3(sign, 0, 0).applyEuler(
+      new THREE.Euler(shoulder[0], shoulder[1], shoulder[2], 'XYZ'),
+    );
+    const extra = wanted < 0 ? wanted : Math.max(0, wanted - Math.asin(clamp(posed.y, -1, 1)));
+    const lift = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), sign * extra);
+    return shoulderQ.premultiply(chestInv).premultiply(lift).premultiply(unifiedWorldQuats.chest);
+  };
+
+  interface AppliedPose {
+    rotations: BoneRotations;
+    handPose: HandPosePreset;
+    detail?: PoseDetail;
+  }
+  let applied: AppliedPose | null = null;
+  const actualWorld = new Map<InternalSlot, THREE.Quaternion>();
+
+  const applyPose = (
+    rotations: BoneRotations,
+    handPose: HandPosePreset,
+    detail?: PoseDetail,
+  ) => {
+    applied = { rotations, handPose, detail };
     updateUnifiedWorldQuats(rotations);
     root.updateMatrixWorld(true);
+    actualWorld.clear();
 
-    const actualWorld = new Map<InternalSlot, THREE.Quaternion>();
     const rootWorldQ = root.getWorldQuaternion(new THREE.Quaternion());
 
     const qHips = unifiedWorldQuats.hips;
@@ -1416,12 +1139,12 @@ export async function loadHumanoidRig(
     setSlotWorldQuat('neck', unifiedWorldQuats.neck, actualWorld, actualWorld.get('spine03') ?? rootWorldQ);
     setSlotWorldQuat('head', unifiedWorldQuats.head, actualWorld, actualWorld.get('neck') ?? rootWorldQ);
 
-    setSlotWorldQuat('leftShoulder', unifiedWorldQuats.leftShoulder, actualWorld, actualWorld.get('spine03') ?? rootWorldQ);
+    setSlotWorldQuat('leftShoulder', clavicleWorldQuat('left', rotations.leftShoulder), actualWorld, actualWorld.get('spine03') ?? rootWorldQ);
     setSlotWorldQuat('leftUpperArm', unifiedWorldQuats.leftUpperArm, actualWorld, actualWorld.get('leftShoulder') ?? rootWorldQ);
     setSlotWorldQuat('leftLowerArm', unifiedWorldQuats.leftLowerArm, actualWorld, actualWorld.get('leftUpperArm') ?? rootWorldQ);
     setSlotWorldQuat('leftHand', unifiedWorldQuats.leftHand, actualWorld, actualWorld.get('leftLowerArm') ?? rootWorldQ);
 
-    setSlotWorldQuat('rightShoulder', unifiedWorldQuats.rightShoulder, actualWorld, actualWorld.get('spine03') ?? rootWorldQ);
+    setSlotWorldQuat('rightShoulder', clavicleWorldQuat('right', rotations.rightShoulder), actualWorld, actualWorld.get('spine03') ?? rootWorldQ);
     setSlotWorldQuat('rightUpperArm', unifiedWorldQuats.rightUpperArm, actualWorld, actualWorld.get('rightShoulder') ?? rootWorldQ);
     setSlotWorldQuat('rightLowerArm', unifiedWorldQuats.rightLowerArm, actualWorld, actualWorld.get('rightUpperArm') ?? rootWorldQ);
     setSlotWorldQuat('rightHand', unifiedWorldQuats.rightHand, actualWorld, actualWorld.get('rightLowerArm') ?? rootWorldQ);
@@ -1437,10 +1160,18 @@ export async function loadHumanoidRig(
     const curlTable = HAND_CURL_ANGLES[handPose];
     const tmpQ = new THREE.Quaternion();
     for (const fj of fingerJoints) {
-      const angle = curlTable[fj.finger][fj.segment] ?? 0;
+      const custom = detail?.fingers?.[fj.side]?.[FINGER_ORDER.indexOf(fj.finger) * 3 + fj.segment];
+      const angle = custom ?? curlTable[fj.finger][fj.segment] ?? 0;
       tmpQ.setFromAxisAngle(fj.curlLocalAxis, angle);
       fj.bone.quaternion.copy(fj.bindLocalQ).multiply(tmpQ);
     }
+
+    for (const toe of ['leftToe', 'rightToe'] as const) {
+      const foot = toe === 'leftToe' ? 'leftFoot' : 'rightFoot';
+      setSlotWorldQuat(toe, unifiedWorldQuats[foot], actualWorld, actualWorld.get(foot) ?? rootWorldQ);
+    }
+    skinHelpers?.update();
+    if (!detail?.lift) bendToesOnFloor();
 
     updateGroundAndPlumb();
   };
@@ -1506,48 +1237,151 @@ export async function loadHumanoidRig(
           st.mesh.skeleton.boneInverses[i].copy(tmpMat);
         });
       }
-      updateGroundAndPlumb();
+      skinHelpers?.syncInverses();
+    }
+
+    // Body proportions changed: contact points, toes and props have to be fitted again
+    if (applied) applyPose(applied.rotations, applied.handPose, applied.detail);
+    else updateGroundAndPlumb();
+  };
+
+  const bodySamples = createBodySamples(
+    meshInfos
+      .filter((info) => !NON_BODY_MESH.test(info.nameLower))
+      .map((info) => info.mesh),
+  );
+
+  const placeOnFloor = () => {
+    root.position.y = 0;
+    root.updateMatrixWorld(true);
+    let minY = Infinity;
+    bodySamples.forEach((p) => {
+      if (p.y < minY) minY = p.y;
+    });
+    if (Number.isFinite(minY)) {
+      root.position.y = -minY + (applied?.detail?.lift ?? 0);
+      root.updateMatrixWorld(true);
     }
   };
 
-  const groundSamples: Array<{ slot: InternalSlot; margin: number }> = [
-    { slot: 'leftToe', margin: 0.018 },
-    { slot: 'rightToe', margin: 0.018 },
-    { slot: 'leftFoot', margin: 0.062 },
-    { slot: 'rightFoot', margin: 0.062 },
-    { slot: 'leftLowerLeg', margin: 0.045 },
-    { slot: 'rightLowerLeg', margin: 0.045 },
-    { slot: 'hips', margin: 0.09 },
-    { slot: 'spine01', margin: 0.095 },
-    { slot: 'spine03', margin: 0.11 },
-    { slot: 'leftUpperArm', margin: 0.05 },
-    { slot: 'rightUpperArm', margin: 0.05 },
-    { slot: 'leftLowerArm', margin: 0.04 },
-    { slot: 'rightLowerArm', margin: 0.04 },
-    { slot: 'leftHand', margin: 0.035 },
-    { slot: 'rightHand', margin: 0.035 },
-    { slot: 'head', margin: 0.11 },
-  ];
+  /** Feet that stand on the ball keep their toes flat on the floor instead of pointing through it. */
+  const bendToesOnFloor = () => {
+    placeOnFloor();
+    let changed = false;
+    for (const [footSlot, toeSlot, footBone] of [
+      ['leftFoot', 'leftToe', 'leftFoot'],
+      ['rightFoot', 'rightToe', 'rightFoot'],
+    ] as const) {
+      const toe = slotBones[toeSlot];
+      if (!toe) continue;
+      const footQ = unifiedWorldQuats[footBone];
+      const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(footQ);
+      const up = new THREE.Vector3(0, 1, 0).applyQuaternion(footQ);
+      const pitch = Math.asin(clamp(-forward.y, -1, 1));
+      if (pitch < 0.06 || up.y < -0.2) continue;
+      const height = toe.getWorldPosition(new THREE.Vector3()).y;
+      const contact = 1 - THREE.MathUtils.smoothstep(height, 0.06, 0.13);
+      if (contact <= 0) continue;
+      const bend = new THREE.Quaternion().setFromAxisAngle(
+        new THREE.Vector3(1, 0, 0),
+        -Math.min(pitch, 1.05) * contact,
+      );
+      setSlotWorldQuat(
+        toeSlot,
+        footQ.clone().multiply(bend),
+        actualWorld,
+        actualWorld.get(footSlot) ?? new THREE.Quaternion(),
+      );
+      changed = true;
+    }
+    if (changed) root.updateMatrixWorld(true);
+  };
+
+  // Props are fitted from the same body points that define the floor contact
+  const props = new PropRig();
+  const limbOfBone = new Map<THREE.Object3D, 'pelvis' | 'forearm'>();
+  for (const [slot, region] of [
+    ['hips', 'pelvis'],
+    ['leftLowerArm', 'forearm'],
+    ['rightLowerArm', 'forearm'],
+  ] as const) {
+    const bone = slotBones[slot];
+    if (!bone) continue;
+    limbOfBone.set(bone, region);
+  }
+  if (slotBones.leftLowerArm) {
+    modelRoot.traverse((obj) => {
+      if (!obj.name.startsWith('helper_')) return;
+      if (obj.name.includes('lowerarm')) limbOfBone.set(obj, 'forearm');
+    });
+  }
+
+  const gripOf = (side: 'left' | 'right'): GripInfo | null => {
+    const hand = slotBones[side === 'left' ? 'leftHand' : 'rightHand'];
+    const knuckle = (finger: FingerJointRig['finger']) =>
+      fingerJoints.find((f) => f.side === side && f.finger === finger && f.segment === 0)?.bone;
+    const index = knuckle('index');
+    const middle = knuckle('middle');
+    const pinky = knuckle('pinky');
+    if (!hand || !index || !middle || !pinky) return null;
+    const at = (o: THREE.Object3D) => o.getWorldPosition(new THREE.Vector3());
+    const wrist = at(hand);
+    const thumbSide = at(index).sub(at(pinky)).normalize();
+    const along = at(middle).sub(wrist);
+    const inward = new THREE.Vector3()
+      .crossVectors(along, thumbSide)
+      .normalize()
+      .multiplyScalar(side === 'left' ? 1 : -1);
+    const center = wrist.addScaledVector(along, 0.95).addScaledVector(inward, 0.03);
+    return { center, thumbSide };
+  };
+
+  const fitProps = () => {
+    const kind = applied?.detail?.prop;
+    if (!kind) {
+      props.fit(undefined, EMPTY_PROP_INPUT);
+      return;
+    }
+    const pelvisPoints: THREE.Vector3[] = [];
+    const forearmPoints: THREE.Vector3[] = [];
+    bodySamples.forEach((p, bone) => {
+      const region = limbOfBone.get(bone);
+      if (region === 'pelvis') pelvisPoints.push(p.clone());
+      else if (region === 'forearm') forearmPoints.push(p.clone());
+    });
+    const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(unifiedWorldQuats.hips);
+    forward.y = 0;
+    if (forward.lengthSq() < 0.02) forward.set(0, 0, 1);
+    forward.normalize();
+    props.fit(kind, {
+      pelvisPoints,
+      forearmPoints,
+      forward,
+      grips: { left: gripOf('left'), right: gripOf('right') },
+    });
+  };
+
+  const measurePose = (
+    rotations: BoneRotations,
+    handPose: HandPosePreset,
+    detail?: PoseDetail,
+  ): THREE.Vector3[] => {
+    const shown = applied;
+    applyPose(rotations, handPose, detail);
+    const points: THREE.Vector3[] = [];
+    bodySamples.forEach((p) => points.push(p.clone()));
+    if (currentVisuals.showProps !== false) points.push(...props.getPoints());
+    if (shown) applyPose(shown.rotations, shown.handPose, shown.detail);
+    return points;
+  };
 
   const tmpVecA = new THREE.Vector3();
   const tmpVecB = new THREE.Vector3();
   const tmpVecC = new THREE.Vector3();
 
   const updateGroundAndPlumb = () => {
-    root.position.y = 0;
-    root.updateMatrixWorld(true);
-
-    let minY = Infinity;
-    for (const sample of groundSamples) {
-      const bone = slotBones[sample.slot];
-      if (!bone) continue;
-      bone.getWorldPosition(tmpVecA);
-      minY = Math.min(minY, tmpVecA.y - sample.margin);
-    }
-    if (Number.isFinite(minY)) {
-      root.position.y = -minY;
-      root.updateMatrixWorld(true);
-    }
+    placeOnFloor();
+    fitProps();
 
     const hipsPos = slotBones.hips
       ? slotBones.hips.getWorldPosition(tmpVecA)
@@ -1678,6 +1512,7 @@ export async function loadHumanoidRig(
 
   const dispose = () => {
     disposed = true;
+    props.dispose();
     for (const g of hitGeoPool) g.dispose();
     hitMat.dispose();
     clayMat.dispose();
@@ -1729,10 +1564,12 @@ export async function loadHumanoidRig(
     modelRoot,
     interactiveMeshes,
     guideGroup,
+    propGroup: props.group,
     hasMorphs,
     setSelectedBone,
     setGuideVisible,
     applyPose,
+    measurePose,
     applyMorphs,
     updateVisuals,
     getBoneWorldPosition,
