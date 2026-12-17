@@ -25,7 +25,7 @@ interface PoseEditorPanelProps {
   rotations: BoneRotations;
   selectedBone: BoneName | null;
   editToolMode: EditToolMode;
-  handPose: HandPosePreset;
+  handPose: HandPosePreset | null;
   onChangeEditToolMode: (mode: EditToolMode) => void;
   onChangeHandPose: (hand: HandPosePreset) => void;
   onSelectBone: (bone: BoneName | null) => void;

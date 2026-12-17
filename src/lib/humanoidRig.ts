@@ -717,7 +717,7 @@ export async function loadHumanoidRig(
 
   // Sculpting & Anatomical Drawing Materials
   const clayMat = new THREE.MeshStandardMaterial({
-    color: 0xe2dcd2,
+    color: 0xc6b8a6,
     roughness: 0.78,
     metalness: 0.03,
   });

@@ -1,4 +1,4 @@
-import type { BoneName, BoneRotations, Vec3 } from '../types/pose';
+import type { BoneName, BoneRotations, PoseDetail, Vec3 } from '../types/pose';
 
 export const BONE_LIST: BoneName[] = [
   'hips',

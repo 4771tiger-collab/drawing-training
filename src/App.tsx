@@ -137,7 +137,7 @@ const HISTORY_LIMIT = 40;
 /** Toolbar heights that the figure should stay clear of, in CSS pixels */
 const UI_INSETS = {
   studio: { top: 60, bottom: 112 },
-  practice: { top: 64, bottom: 104 },
+  practice: { top: 84, bottom: 104 },
   zen: { top: 12, bottom: 12 },
 };
 
@@ -667,7 +667,7 @@ export function App() {
       setActivePoseId(pose.id);
       setActivePoseName(pose.name);
       if (entry.camera) {
-        viewportRef.current?.applyCameraState(entry.camera);
+        viewportRef.current?.frameFromCamera(entry.camera, poseView);
       } else if (view.randomize) {
         viewportRef.current?.setRandomCamera(view.elevationMode, poseView);
       } else if (pose.camera && !mirrored) {

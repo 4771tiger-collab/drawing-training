@@ -73,6 +73,8 @@ export interface Viewport3DHandle {
   flipCameraMirror: () => void;
   getCameraState: () => CameraState;
   applyCameraState: (state: CameraState) => void;
+  /** Re-frames the pose from the direction of a stored camera, so a different body still fits. */
+  frameFromCamera: (state: CameraState, pose?: PoseView) => void;
 }
 
 interface Viewport3DProps {
@@ -482,6 +484,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         target: [s.controls.target.x, s.controls.target.y, s.controls.target.z],
         focalLength: s.currentFocalLength,
       };
+    },
+
+    frameFromCamera: (state: CameraState, pose?: PoseView) => {
+      const dir = new THREE.Vector3(...state.position).sub(new THREE.Vector3(...state.target));
+      if (dir.lengthSq() < 1e-8) dir.copy(currentViewDir());
+      frameView(dir.normalize(), pose);
     },
 
     applyCameraState: (state: CameraState) => {
@@ -1153,6 +1161,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     if (!s.isDraggingGizmo) {
       syncGizmoProxy(s.rig, s.transformControls, s.gizmoProxy);
     }
+    // A taller or wider body no longer fits the frame that was computed for the previous one
+    if (s.autoFramed) frameView(currentViewDir());
     s.needsRender = true;
   }, [display.morphs]);
 
@@ -1281,8 +1291,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
     const contrast = THREE.MathUtils.clamp(display.lightContrast, 0.2, 1.0);
     s.keyLight.intensity = 1.25 + contrast * 1.45;
-    s.hemiLight.intensity = 0.88 - contrast * 0.55;
-    s.scene.environmentIntensity = 0.78 - contrast * 0.42;
+    s.hemiLight.intensity = 0.7 - contrast * 0.5;
+    s.scene.environmentIntensity = 0.6 - contrast * 0.4;
     s.rimLight.intensity = display.lightPreset === 'rim' ? 1.55 : 0.45;
     s.needsRender = true;
   }, [display, photoOverlayMode, photoPreviewUrl]);
